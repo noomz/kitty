@@ -258,7 +258,8 @@ class TestParser(BaseTest):
             cuts = sorted(rng.sample(range(1, len(data)), min(len(data) - 1, rng.choice((0, 0, 1, 3)))))
             parts = [data[a:b] for a, b in zip([0] + cuts, cuts + [len(data)])]
             expected = decode(parts, 1)
-            for which in (2, 3):
+            # 0 is the dispatcher, which mixes the scalar and SIMD decoders
+            for which in (0, 2, 3):
                 if not unsupported(which):
                     self.ae(expected, decode(parts, which), f'seed={seed} {which=} {parts=}')
         test_utf8_decode_to_sentinel(b'', -1)
@@ -329,6 +330,20 @@ class TestParser(BaseTest):
                     x(prefix + b'\xc3', b'\xa4' + suffix)
                     x(prefix + b'\xe2', b'\x89\xa4' + suffix)
                     x(prefix + b'\xe2\x89', b'\xa4' + suffix)
+
+        # The dispatcher decodes short runs before an ESC without SIMD,
+        # including when an incomplete sequence from the previous call is pending
+        for which in (0, 2, 3):
+            x = partial(t, which=which)
+            for n in range(18):
+                x(b'a' * n + b'\x1b')
+                x(b'a' * n + '日'.encode() + b'\x1bb')
+            for pending in (b'\xc3', b'\xe2', b'\xe2\x89', b'\xf0\x9f\x98'):
+                for after in (b'', b'ab', '日'.encode(), b'\x80ab', b'\xa4ab'):
+                    x(b'z' + pending, after + b'\x1bcd')
+                    x(b'z' * 40 + pending, after + b'\x1bcd')
+            for invalid in (b'\x80', b'\xff', b'\xc0\x80', b'\xed\xa0\x80'):
+                x(b'ab' + invalid + b'cd\x1b')
 
         def test_expected(src, expected, which=2):
             if unsupported(which):
@@ -1223,6 +1238,9 @@ class TestParser(BaseTest):
         pb('\033]7501;?\033\\', ('program_status_report', '?'))
         pb('\033]7501;state=working:progress=40\x07', ('program_status_report', 'state=working:progress=40'))
         self.ae(c.program_status_reports, ['?', 'state=working:progress=40'])
+        pb('\033]5524;i=x1\033\\', ('activation_token_request', 'i=x1'))
+        pb('\033]5524;i=x2:p=?\x07', ('activation_token_request', 'i=x2:p=?'))
+        self.ae(c.activation_token_requests, ['i=x1', 'i=x2:p=?'])
 
     def test_dcs_codes(self):
         s = self.create_screen()
@@ -1334,6 +1352,7 @@ class TestParser(BaseTest):
                 k[f] = k.get(f, '\0').encode('ascii')
             for f in 'id x y width height capacity private_overflow delta'.split():
                 k.setdefault(f, 0)
+            k.setdefault('position', -(2**31))  # not specified
             return ('smooth_scroll_command', k)
 
         def t(cmd, **kw):
@@ -1347,6 +1366,10 @@ class TestParser(BaseTest):
         t('a=d:i=1:x=2:y=3:w=4:h=5:o=h:k=2:p=1', action='d', id=1, x=2, y=3, width=4, height=5, orientation='h', capacity=2, private_overflow=1)
         t('a=s:i=1:d=-17', action='s', id=1, delta=-17)
         t('a=s:i=1:d=17', action='s', id=1, delta=17)
+        t('a=s:i=1:P=-17', action='s', id=1, position=-17)
+        t('a=d:i=1:P=0', action='d', id=1, position=0)
+        t('a=s:P=2147483647', action='s', position=2**31 - 1)
+        t('a=s:P=-2147483648', action='s')  # out of the range of positions, same as not specified
         t('a=r', action='r')
         t('a=q:e=Z', action='q', query_action='Z')
         t('a=s:d=-2147483648', action='s', delta=-(2**31))

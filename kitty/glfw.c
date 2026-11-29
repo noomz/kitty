@@ -40,12 +40,8 @@ default_swap_interval(void) {
 // Must be called with the surface current
 static void
 apply_swap_interval(gpu_surface_t surface, int val) {
-    (void)val;
-    (void)surface;
-#ifndef __APPLE__
     if (val < 0) val = default_swap_interval();
     gpu_surface_set_swap_interval(surface, val);
-#endif
 }
 
 // GPU surfaces {{{
@@ -456,15 +452,11 @@ cocoa_os_window_resized(GLFWwindow *w) {
 // Apply a changed value of the render_interval option to an existing OS Window
 void
 apply_render_interval_to_os_window(OSWindow *w) {
-#ifdef __APPLE__
-    (void)w;
-#else
     // The swap interval is zero during a live resize, it is restored when the resize ends
     if (!w->handle || !w->gpu_surface || w->live_resize.in_progress) return;
     gpu_surface_t orig_surface = make_os_window_context_current(w);
     apply_swap_interval(w->gpu_surface, -1);
     if (orig_surface) gpu_make_surface_current(orig_surface);
-#endif
     w->needs_render = true;
 }
 
@@ -473,14 +465,14 @@ change_live_resize_state(OSWindow *w, bool in_progress) {
     if (in_progress != w->live_resize.in_progress) {
         w->live_resize.in_progress = in_progress;
         w->live_resize.num_of_resize_events = 0;
-#ifdef __APPLE__
-        cocoa_out_of_sequence_render(w);
-#else
+        // During a live resize the window contents must be presented
+        // immediately, without waiting for the next vertical blank
         gpu_surface_t orig_surface = make_os_window_context_current(w);
         apply_swap_interval(w->gpu_surface, in_progress ? 0 : -1);
-        if (orig_surface) gpu_make_surface_current(orig_surface);
-
+#ifdef __APPLE__
+        cocoa_out_of_sequence_render(w);
 #endif
+        if (orig_surface) gpu_make_surface_current(orig_surface);
     }
 }
 
@@ -859,8 +851,20 @@ touch_point_state_name(GLFWTouchPointState t) {
 
 // Moves the mouse position kitty uses to the finger and reports the move, without
 // showing the mouse cursor, which is not where the finger is
+// The OS window of the current touch gesture. It is looked up afresh for every
+// mouse event synthesized from a touch, as dispatching those events can run Python
+// code that creates OS windows, re-allocating the array of OS windows.
+static OSWindow *
+touch_os_window(void) {
+    OSWindow *osw = os_window_for_id(touch_gesture.os_window_id);
+    global_state.callback_os_window = osw;
+    return osw;
+}
+
 static void
-touch_move_mouse(OSWindow *osw, double x, double y, int mods) {
+touch_move_mouse(double x, double y, int mods) {
+    OSWindow *osw = touch_os_window();
+    if (!osw) return;
     const monotonic_t now = monotonic();
     osw->last_mouse_activity_at = now;
     osw->cursor_blink_zero_time = now;
@@ -872,7 +876,9 @@ touch_move_mouse(OSWindow *osw, double x, double y, int mods) {
 }
 
 static void
-touch_press_left_button(OSWindow *osw, int action, int mods) {
+touch_press_left_button(int action, int mods) {
+    OSWindow *osw = touch_os_window();
+    if (!osw) return;
     global_state.mods_at_last_key_or_button_event = mods;
     dispatch_mouse_button(osw, GLFW_MOUSE_BUTTON_LEFT, action, mods, 0);
 }
@@ -880,10 +886,10 @@ touch_press_left_button(OSWindow *osw, int action, int mods) {
 // The momentum scroller delivers its scroll events through scroll_callback() at
 // once, which clears global_state.callback_os_window, so it is restored afterwards
 static void
-touch_scroll(GLFWwindow *w, OSWindow *osw, double dx, double dy, bool stopped, int mods, monotonic_t timestamp) {
+touch_scroll(GLFWwindow *w, double dx, double dy, bool stopped, int mods, monotonic_t timestamp) {
     if (!glfwFeedMomentumScroller) return;
     glfwFeedMomentumScroller(w, dx, dy, mods, stopped, timestamp);
-    global_state.callback_os_window = osw;
+    touch_os_window();
 }
 
 static void
@@ -892,11 +898,11 @@ touch_gesture_reset(void) {
 }
 
 static void
-touch_gesture_cancel(OSWindow *osw, int mods) {
+touch_gesture_cancel(int mods) {
     switch (touch_gesture.state) {
         case TOUCH_SELECTING:
             // The button is let go, so that it is not left held down
-            if (osw) touch_press_left_button(osw, GLFW_RELEASE, mods);
+            touch_press_left_button(GLFW_RELEASE, mods);
             break;
         case TOUCH_SCROLLING:
             if (glfwCancelMomentumScroll) glfwCancelMomentumScroll();
@@ -909,25 +915,25 @@ touch_gesture_cancel(OSWindow *osw, int mods) {
 }
 
 static void
-touch_gesture_moved(GLFWwindow *w, OSWindow *osw, const GLFWTouchPoint *p, int mods, monotonic_t timestamp) {
+touch_gesture_moved(GLFWwindow *w, const GLFWTouchPoint *p, int mods, monotonic_t timestamp) {
     switch (touch_gesture.state) {
         case TOUCH_PENDING:
             if (fabs(p->x - touch_gesture.start_x) <= TOUCH_TAP_SLOP && fabs(p->y - touch_gesture.start_y) <= TOUCH_TAP_SLOP) return;
             if (timestamp - touch_gesture.down_at >= TOUCH_SELECT_HOLD) {
                 touch_gesture.state = TOUCH_SELECTING;
-                touch_move_mouse(osw, touch_gesture.start_x, touch_gesture.start_y, mods);
-                touch_press_left_button(osw, GLFW_PRESS, mods);
-                touch_move_mouse(osw, p->x, p->y, mods);
+                touch_move_mouse(touch_gesture.start_x, touch_gesture.start_y, mods);
+                touch_press_left_button(GLFW_PRESS, mods);
+                touch_move_mouse(p->x, p->y, mods);
             } else {
                 touch_gesture.state = TOUCH_SCROLLING;
                 // Scroll events go to the kitty window under the mouse position, and
                 // are reported at it to programs that track the mouse
-                touch_move_mouse(osw, touch_gesture.start_x, touch_gesture.start_y, mods);
-                touch_scroll(w, osw, p->x - touch_gesture.start_x, p->y - touch_gesture.start_y, false, mods, timestamp);
+                touch_move_mouse(touch_gesture.start_x, touch_gesture.start_y, mods);
+                touch_scroll(w, p->x - touch_gesture.start_x, p->y - touch_gesture.start_y, false, mods, timestamp);
             }
             break;
-        case TOUCH_SELECTING: touch_move_mouse(osw, p->x, p->y, mods); break;
-        case TOUCH_SCROLLING: touch_scroll(w, osw, p->x - touch_gesture.last_x, p->y - touch_gesture.last_y, false, mods, timestamp); break;
+        case TOUCH_SELECTING: touch_move_mouse(p->x, p->y, mods); break;
+        case TOUCH_SCROLLING: touch_scroll(w, p->x - touch_gesture.last_x, p->y - touch_gesture.last_y, false, mods, timestamp); break;
         case TOUCH_IDLE:
         case TOUCH_IGNORED: break;
     }
@@ -936,15 +942,15 @@ touch_gesture_moved(GLFWwindow *w, OSWindow *osw, const GLFWTouchPoint *p, int m
 }
 
 static void
-touch_gesture_released(GLFWwindow *w, OSWindow *osw, int mods, monotonic_t timestamp) {
+touch_gesture_released(GLFWwindow *w, int mods, monotonic_t timestamp) {
     switch (touch_gesture.state) {
         case TOUCH_PENDING:
-            touch_move_mouse(osw, touch_gesture.start_x, touch_gesture.start_y, mods);
-            touch_press_left_button(osw, GLFW_PRESS, mods);
-            touch_press_left_button(osw, GLFW_RELEASE, mods);
+            touch_move_mouse(touch_gesture.start_x, touch_gesture.start_y, mods);
+            touch_press_left_button(GLFW_PRESS, mods);
+            touch_press_left_button(GLFW_RELEASE, mods);
             break;
-        case TOUCH_SELECTING: touch_press_left_button(osw, GLFW_RELEASE, mods); break;
-        case TOUCH_SCROLLING: touch_scroll(w, osw, 0, 0, true, mods, timestamp); break;
+        case TOUCH_SELECTING: touch_press_left_button(GLFW_RELEASE, mods); break;
+        case TOUCH_SCROLLING: touch_scroll(w, 0, 0, true, mods, timestamp); break;
         case TOUCH_IDLE:
         case TOUCH_IGNORED: break;
     }
@@ -977,13 +983,13 @@ touch_callback(GLFWwindow *w, const GLFWTouchEvent *ev) {
         return;
     }
     if (ev->type == GLFW_TOUCH_CANCEL) {
-        touch_gesture_cancel(osw, mods);
+        touch_gesture_cancel(mods);
         request_tick_callback();
         global_state.callback_os_window = NULL;
         return;
     }
     if (ev->type == GLFW_TOUCH_BEGIN) {
-        touch_gesture_cancel(osw, mods);
+        touch_gesture_cancel(mods);
         touch_gesture.os_window_id = osw->id;
         if (ev->num_points == 1) {
             const GLFWTouchPoint *p = ev->points;
@@ -1003,8 +1009,8 @@ touch_callback(GLFWwindow *w, const GLFWTouchEvent *ev) {
             continue;
         }
         switch (p->state) {
-            case GLFW_TOUCH_POINT_MOVED: touch_gesture_moved(w, osw, p, mods, ev->timestamp); break;
-            case GLFW_TOUCH_POINT_RELEASED: touch_gesture_released(w, osw, mods, ev->timestamp); break;
+            case GLFW_TOUCH_POINT_MOVED: touch_gesture_moved(w, p, mods, ev->timestamp); break;
+            case GLFW_TOUCH_POINT_RELEASED: touch_gesture_released(w, mods, ev->timestamp); break;
             case GLFW_TOUCH_POINT_PRESSED:
             case GLFW_TOUCH_POINT_STATIONARY: break;
         }
@@ -1044,8 +1050,37 @@ cancel_os_window_bell_attention(OSWindow *w) {
     }
 }
 
+static void window_focus_callback(GLFWwindow *w, int focused);
+
+static void
+unfocus_stale_os_windows(GLFWwindow *focused_window) {
+    // On macOS, new windows are assumed to be focused when created, as macOS
+    // does not send the focus in event until the window is shown. If the
+    // window never actually becomes key, for instance, because it was created
+    // with --keep-focus and focus went back to another window, it never gets
+    // a focus out event and remains focused. Since only one window can be key,
+    // when a window gets focus, any other window that is still marked focused
+    // but is not actually key is stale, so send it a focus out.
+    id_type stale[16];
+    size_t num_stale = 0;
+    for (size_t i = 0; i < global_state.num_os_windows && num_stale < arraysz(stale); i++) {
+        OSWindow *q = global_state.os_windows + i;
+        if (q->handle && q->handle != focused_window && q->is_focused && !glfwGetWindowAttrib(q->handle, GLFW_FOCUSED)) stale[num_stale++] = q->id;
+    }
+    // Look the windows up again each time, as the callback calls into Python,
+    // which can close OS windows
+    for (size_t i = 0; i < num_stale; i++) {
+        OSWindow *q = os_window_for_id(stale[i]);
+        if (q && q->handle && q->is_focused) {
+            debug_input("Unfocusing OS window 0x%llu as it is not actually focused\n", q->id);
+            window_focus_callback(q->handle, 0);
+        }
+    }
+}
+
 static void
 window_focus_callback(GLFWwindow *w, int focused) {
+    if (focused && global_state.is_apple) unfocus_stale_os_windows(w);
     if (!set_callback_window(w)) return;
 #define osw global_state.callback_os_window
     debug_input("\x1b[35mon_focus_change\x1b[m: window id: 0x%llu focused: %d\n", osw->id, focused);
@@ -1238,6 +1273,7 @@ static void
 drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
     if (!set_callback_window(window)) return;
     OSWindow *os_window = global_state.callback_os_window;
+    const id_type os_window_id = os_window->id;
     Window *w = NULL;
     id_type wid = global_state.mouse_hover_in_window;
     bool is_kitty_ui_drag = false;
@@ -1248,12 +1284,42 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
         }
     }
     bool is_client_drop = !is_kitty_ui_drag && wid && (w = window_for_window_id(wid)) && w->drop.wanted;
+    const id_type modal_id = modal_window_id(os_window);
+    if (modal_id && !is_kitty_ui_drag) {
+        // Nothing can be dropped while a modal popup gets all input. Drags of
+        // kitty tabs and windows are allowed to finish, as they are with the
+        // mouse, refusing their drop would detach them into a new OS window.
+        switch (ev->type) {
+            case GLFW_DROP_ENTER:
+            case GLFW_DROP_MOVE:
+            case GLFW_DROP_STATUS_UPDATE:
+            case GLFW_DROP_DROP:
+                // The windows the drag was over before the popup appeared are told it has left
+                for (size_t tc = 0; tc < os_window->num_tabs; tc++) {
+                    Tab *t = os_window->tabs + tc;
+                    for (size_t i = 0; i < t->num_windows; i++) {
+                        if (t->windows[i].drop.hovered) drop_left_child(t->windows + i);
+                    }
+                }
+                if (ev->type == GLFW_DROP_DROP) {
+                    call_boss(modal_input_blocked, "K", modal_id);
+                    ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC);
+                } else {
+                    ev->num_mimes = 0;
+                    zero_at_ptr(&ev->operation);
+                }
+                return;
+            default: break;
+        }
+    }
     switch (ev->type) {
         case GLFW_DROP_ENTER:
         case GLFW_DROP_MOVE:
             global_state.drop_dest.drop_has_happened = false;
             global_state.drop_dest.os_window_id = os_window->id;
             on_mouse_position_update(ev->xpos, ev->ypos, 0);
+            // The mouse event handlers can run Python code that creates OS windows, re-allocating the array of OS windows
+            if (!(os_window = os_window_for_id(os_window_id))) break;
             os_window->last_drag_event.x = (int)os_window->mouse_x;
             os_window->last_drag_event.y = (int)os_window->mouse_y;
             // Re-evaluate which kitty window is now under the cursor after the
@@ -1304,7 +1370,19 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                 on_drop_move, "KiiOO", os_window->id, os_window->last_drag_event.x, os_window->last_drag_event.y, ev->from_self ? Py_True : Py_False, Py_True);
             break;
         case GLFW_DROP_DROP:
-            if (w && OPT(focus_follows_mouse).on_drop) { call_boss(set_active_window, "KO", w->id, Py_True); }
+            if (w && OPT(focus_follows_mouse).on_drop) {
+                wid = w->id;
+                call_boss(set_active_window, "KO", wid, Py_True);
+                // Python code can re-allocate the arrays of windows and OS windows, and,
+                // on macOS, focusing another OS window synchronously clears callback_os_window
+                os_window = os_window_for_id(os_window_id);
+                w = window_for_window_id(wid);
+                if (!os_window || (is_client_drop && !w)) {
+                    ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC);
+                    break;
+                }
+                global_state.callback_os_window = os_window;
+            }
             Py_CLEAR(global_state.drop_dest.data);
             global_state.drop_dest.drop_has_happened = true;
             global_state.drop_dest.client_window_data_request = 0;
@@ -2691,13 +2769,6 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         w->hide_on_focus_loss = lsc->hide_on_focus_loss;
     }
     update_os_window_references();
-    if (!w->is_layer_shell || (global_state.is_apple && w->is_layer_shell && lsc->focus_policy == GLFW_FOCUS_EXCLUSIVE)) {
-        for (size_t i = 0; i < global_state.num_os_windows; i++) {
-            // On some platforms (macOS) newly created windows don't get the initial focus in event
-            OSWindow *q = global_state.os_windows + i;
-            q->is_focused = q == w ? true : false;
-        }
-    }
     w->fonts_data = fonts_data;
     w->shown_once = true;
     w->last_focused_counter = ++focus_counter;
@@ -2732,8 +2803,21 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     glfwSetDragSourceCallback(glfw_window, drag_source_callback);
     glfwSetDropEventCallback(glfw_window, drop_dest_callback);
     monotonic_t now = monotonic();
-    w->is_focused = true;
-    record_os_window_focus_change_for_shaders(w, true);
+    // The initial focus in event can arrive while the window is being
+    // created, before the focus callback is set, so use the actual focus
+    // state, the compositor/window manager might not focus a new window at
+    // all, for instance, due to focus stealing prevention. macOS does not send
+    // the initial focus in event for newly created windows, so there, windows
+    // that are shown and can take keyboard focus are assumed to get it.
+    const bool initially_focused = global_state.is_apple ? window_state != WINDOW_HIDDEN && (!lsc || lsc->focus_policy == GLFW_FOCUS_EXCLUSIVE)
+                                                         : glfwGetWindowAttrib(glfw_window, GLFW_FOCUSED) != 0;
+    if (initially_focused) {
+        for (size_t i = 0; i < global_state.num_os_windows; i++) {
+            OSWindow *q = global_state.os_windows + i;
+            q->is_focused = q == w ? true : false;
+        }
+        record_os_window_focus_change_for_shaders(w, true);
+    }
     w->cursor_blink_zero_time = now;
     w->last_mouse_activity_at = now;
     w->mouse_activate_deadline = -1;
@@ -3147,6 +3231,14 @@ glfw_get_system_color_theme(PyObject UNUSED *self, PyObject *args) {
 }
 
 static PyObject *
+glfw_get_icon_theme_name(PyObject UNUSED *self, PyObject *args UNUSED) {
+    // Returns an empty string if GLFW is not loaded or the desktop settings do
+    // not specify an icon theme.
+    const char *name = glfwGetIconThemeName ? glfwGetIconThemeName() : NULL;
+    return PyUnicode_FromString(name ? name : "");
+}
+
+static PyObject *
 glfw_get_key_name(PyObject UNUSED *self, PyObject *args) {
     int key, native_key;
     if (!PyArg_ParseTuple(args, "ii", &key, &native_key)) return NULL;
@@ -3378,9 +3470,16 @@ static void
 activation_token_callback(GLFWwindow *window UNUSED, const char *token, void *data) {
     if (!token || !token[0]) {
         token = "";
-        log_error("Wayland: Did not get activation token from compositor. Use a better compositor.");
+        // Programs can request tokens via OSC 5524, so do not flood the log
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            log_error("Wayland: Did not get activation token from compositor. Use a better compositor.");
+        }
     }
-    PyObject *ret = PyObject_CallFunction(data, "s", token);
+    // Tokens should be UTF-8, but the compositor might not ensure it
+    RAII_PyObject(pytoken, PyUnicode_DecodeUTF8(token, strlen(token), "replace"));
+    PyObject *ret = pytoken ? PyObject_CallFunctionObjArgs(data, pytoken, NULL) : NULL;
     if (ret == NULL) PyErr_Print();
     else Py_DECREF(ret);
     Py_CLEAR(data);
@@ -4410,6 +4509,7 @@ static PyMethodDef module_methods[] = {
     METHODB(wayland_compositor_data, METH_NOARGS),
     METHODB(get_click_interval, METH_NOARGS),
     METHODB(glfw_get_keyboard_repeat_interval, METH_NOARGS),
+    METHODB(glfw_get_icon_theme_name, METH_NOARGS),
     METHODB(is_layer_shell_supported, METH_NOARGS),
     METHODB(x11_window_id, METH_O),
     METHODB(strip_csi, METH_O),

@@ -311,6 +311,30 @@ contains_mouse(Window *w) {
 }
 
 static bool
+floating_window_area_contains_mouse(const Tab *t, Window *w) {
+    // True if the mouse is anywhere over a visible floating window, including
+    // its title bar, padding and border. Its margin is transparent, so the
+    // mouse is over the windows below there. The outer edge of the border is
+    // that of the frame of the window, see float_rects() in borders.py.
+    if (!w->float_z || !w->visible || !w->render_data.screen) return false;
+    const double mx = global_state.callback_os_window->mouse_x, my = global_state.callback_os_window->mouse_y;
+    for (unsigned i = t->border_rects.num_base_rects; i < t->border_rects.num_border_rects; i++) {
+        const BorderRect *r = t->border_rects.rect_buf + i;
+        if (r->owner == w->id && r->is_frame) return r->px.left <= mx && mx < r->px.right && r->px.top <= my && my < r->px.bottom;
+    }
+    // No frame, use the whole area of the window
+    const WindowGeometry *g = &w->render_data.geometry;
+    double top = g->top, bottom = g->bottom;
+    const WindowRenderData *trd = &w->window_title_render_data;
+    if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top) {
+        top = MIN(top, (double)trd->geometry.top);
+        bottom = MAX(bottom, (double)trd->geometry.bottom);
+    }
+    const double x = global_state.callback_os_window->mouse_x, y = global_state.callback_os_window->mouse_y;
+    return (double)g->left - g->spaces.left <= x && x < (double)g->right + g->spaces.right && top - g->spaces.top <= y && y < bottom + g->spaces.bottom;
+}
+
+static bool
 border_contains_mouse(BorderRect *br, double tolerance, Edge *edges) {
     bool ans = false;
     double x = global_state.callback_os_window->mouse_x, y = global_state.callback_os_window->mouse_y;
@@ -556,9 +580,18 @@ calculate_scrollbar_geometry(const Window *w) {
     return geom;
 }
 
+// Whether the scrollbar is shown or would be shown if the mouse were over it.
+// The area of a scrollbar that cannot be shown, for instance, because the
+// alternate screen is active or the window is not scrolled with the default
+// visibility policy, must not take mouse events from the program.
+static bool
+scrollbar_can_be_shown(const Window *w) {
+    return validate_scrollbar_state(w) && screen_has_scrollbar(w->render_data.screen, true);
+}
+
 static ScrollbarHitType
 get_scrollbar_hit_type(const Window *w, double mouse_x, double mouse_y) {
-    if (!w || !validate_scrollbar_state(w)) return SCROLLBAR_HIT_NONE;
+    if (!w || !scrollbar_can_be_shown(w)) return SCROLLBAR_HIT_NONE;
 
     ScrollbarGeometry geom = calculate_scrollbar_geometry(w);
 
@@ -1143,8 +1176,10 @@ add_press(Window *w, int button, int modifiers) {
     Screen *screen = w->render_data.screen;
     int count = multi_click_count(w, button);
     if (count > 1) {
-        if (screen) dispatch_mouse_event(w, button, count, modifiers, screen->modes.mouse_tracking_mode != 0);
+        // Clear the queue before dispatching as the dispatch can run Python
+        // code that adds windows, re-allocating the windows array, invalidating q
         if (count > 2) q->length = 0;
+        if (screen) dispatch_mouse_event(w, button, count, modifiers, screen->modes.mouse_tracking_mode != 0);
     }
 }
 #undef N
@@ -1276,11 +1311,19 @@ HANDLER(handle_button_event) {
 
     Tab *t = osw->tabs + osw->active_tab;
     bool is_release = !osw->mouse_button_pressed[button];
+    if (!is_release) w->last_user_input_at = monotonic();
     clear_potential_drag(w, button, is_release);
 
     if (handle_scrollbar_mouse(w, button, is_release ? RELEASE : PRESS, modifiers)) return;
 
-    if (osw->is_focused && window_idx != t->active_window && !is_release) { call_boss(switch_focus_to_in_active_tab, "K", t->windows[window_idx].id); }
+    const id_type wid = w->id;
+    // Clicking a floating window raises it, even when it has the focus, unless it is already topmost
+    const bool needs_raise = w->float_z && window_idx + 1 < t->num_windows;
+    if (osw->is_focused && (window_idx != t->active_window || needs_raise) && !is_release) {
+        call_boss(switch_focus_to_in_active_tab, "K", t->windows[window_idx].id);
+        // Python code can add windows, tabs and OS windows, re-allocating their arrays
+        if (!(osw = global_state.callback_os_window) || !(w = window_for_id(wid))) return;
+    }
 
     Screen *screen = w->render_data.screen;
     if (!screen) return;
@@ -1289,8 +1332,11 @@ HANDLER(handle_button_event) {
     if (!set_mouse_position(w, &a, &b)) return;
     if (!is_release) arm_potential_drag(w, button);
     if (button == GLFW_MOUSE_BUTTON_LEFT && !is_release) osw->shader_anim_event_registry |= (1u << SHADER_ANIM_EVENT_POINTER_LEFT_BUTTON_PRESS);
-    id_type wid = w->id;
-    if (!dispatch_mouse_event(w, button, is_release ? -1 : 1, modifiers, screen->modes.mouse_tracking_mode != 0)) {
+    const bool handled = dispatch_mouse_event(w, button, is_release ? -1 : 1, modifiers, screen->modes.mouse_tracking_mode != 0);
+    // the windows and tabs arrays might have been re-alloced in dispatch_mouse_event
+    w = window_for_id(wid);
+    if (!w || !(screen = w->render_data.screen)) return;
+    if (!handled) {
         if (detailed_mouse_events(screen)) {
             // Releases are reported below, if their presses were reported
             if (!is_release) report_detailed_press(w, button, all_modifiers);
@@ -1302,10 +1348,6 @@ HANDLER(handle_button_event) {
             }
         }
     }
-    // the windows array might have been re-alloced in dispatch_mouse_event
-    w = NULL;
-    for (size_t i = 0; i < t->num_windows && !w; i++)
-        if (t->windows[i].id == wid) w = t->windows + i;
     // The release of every button whose press was reported is reported, even
     // if kitty also handled it
     if (w && is_release && w->render_data.screen && detailed_mouse_events(w->render_data.screen)) {
@@ -1331,7 +1373,14 @@ HANDLER(handle_event) {
     // The handlers remove the lock modifiers themselves, as programs receiving
     // detailed mouse events are told about them
     set_mouse_cursor_for_screen(w->render_data.screen);
-    set_currently_hovered_window(w->id, modifiers, true);
+    const id_type wid = w->id;
+    set_currently_hovered_window(wid, modifiers, true);
+    // Focusing a window, as for focus_follows_mouse, can raise a floating window, re-ordering the windows array
+    OSWindow *osw = global_state.callback_os_window;
+    if (!osw || !osw->num_tabs || !(w = window_for_id(wid))) return;
+    Tab *t = osw->tabs + osw->active_tab;
+    if (w < t->windows || w >= t->windows + t->num_windows) return;
+    window_idx = (unsigned)(w - t->windows);
     if (button == -1) {
         button = currently_pressed_button();
         handle_move_event(w, button, modifiers, window_idx);
@@ -1418,7 +1467,19 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
     }
     if (in_central && w->num_tabs > 0) {
         Tab *t = global_state.callback_os_window->tabs + global_state.callback_os_window->active_tab;
-        if (detect_borders && num_visible_windows(t) > 1) {
+        // Floating windows are at the end of the windows array and are on top
+        // of the other windows, so the topmost one under the mouse hides the
+        // borders and windows below it
+        unsigned float_under_mouse = t->num_windows;
+        for (unsigned i = t->num_windows; i-- > 0 && t->windows[i].float_z;) {
+            if (floating_window_area_contains_mouse(t, t->windows + i)) {
+                float_under_mouse = i;
+                break;
+            }
+        }
+        const bool is_over_float = float_under_mouse < t->num_windows;
+        const id_type float_id_under_mouse = is_over_float ? t->windows[float_under_mouse].id : 0;
+        if (detect_borders && (is_over_float || num_visible_windows(t) > 1)) {
             id_type window_id = 0;
             double dpi = (w->fonts_data->logical_dpi_x + w->fonts_data->logical_dpi_y) / 2.;
             double tolerance = ((long)round((OPT(window_drag_tolerance) * (dpi / 72.0))));
@@ -1428,6 +1489,9 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
             for (unsigned i = 0; i < t->border_rects.num_border_rects; i++) {
                 BorderRect *br = t->border_rects.rect_buf + i;
                 if (!br->border_type) continue;
+                // Over a floating window only its own borders count. Otherwise the borders of
+                // floating windows count too, so that they can be grabbed from just outside.
+                if (is_over_float && br->owner != float_id_under_mouse) continue;
                 Edge edges = 0;
                 if (border_contains_mouse(br, 0, &edges)) {
                     ans.window_border |= edges;
@@ -1460,6 +1524,12 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
                 }
             }
             if (!is_within_border_without_tolerance) {
+                // A border of a floating window and one of another window are never
+                // combined into a corner, the nearer one is used
+                if (closest_vert && closest_horiz && closest_vert->owner != closest_horiz->owner) {
+                    if (closest_vert_dist <= closest_horiz_dist) closest_horiz = NULL;
+                    else closest_vert = NULL;
+                }
                 if (closest_vert && border_contains_mouse(closest_vert, tolerance, &ans.window_border) && !window_id)
                     window_id = closest_vert->border_type < 0 ? -closest_vert->border_type : closest_vert->border_type;
                 if (closest_horiz && border_contains_mouse(closest_horiz, tolerance, &ans.window_border) && !window_id)
@@ -1494,13 +1564,12 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
                 ans.window_border = 0;
             }
         }
-        for (unsigned int i = 0; i < t->num_windows; i++) {
+        // Searched from the end, so that floating windows are found before the windows below them
+        for (unsigned int i = is_over_float ? float_under_mouse + 1 : t->num_windows; i-- > 0;) {
             Window *win = t->windows + i;
-            if (contains_mouse(win) && win->render_data.screen) {
-                ans.window_idx = i;
-                ans.window = win;
-                break;
-            } else if (detect_title_bar && win->visible) {
+            // The title bar is checked first, as the area of the window used by
+            // contains_mouse() extends over it by the padding of the window
+            if (detect_title_bar && win->visible) {
                 const WindowRenderData *trd = &win->window_title_render_data;
                 if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top) {
                     if (w->mouse_x >= trd->geometry.left && w->mouse_x < trd->geometry.right && w->mouse_y >= trd->geometry.top &&
@@ -1512,12 +1581,20 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
                     }
                 }
             }
+            if (contains_mouse(win) && win->render_data.screen) {
+                ans.window_idx = i;
+                ans.window = win;
+                break;
+            }
+            // The mouse is over the decorations of a floating window, not the windows below it
+            if (i == float_under_mouse) break;
         }
         // If no window was found via contains_mouse, check if the mouse is in any
         // window's scrollbar hit area. The scrollbar may be drawn in the margin
         // which is outside the area covered by contains_mouse.
         if (!ans.window && OPT(scrollbar_interactive)) {
-            for (unsigned int i = 0; i < t->num_windows; i++) {
+            // Over a floating window only its own scrollbar counts
+            for (unsigned int i = is_over_float ? float_under_mouse : 0; i < (is_over_float ? float_under_mouse + 1 : t->num_windows); i++) {
                 Window *win = t->windows + i;
                 if (!win->visible || !win->render_data.screen) continue;
                 if (get_scrollbar_hit_type(win, w->mouse_x, w->mouse_y) != SCROLLBAR_HIT_NONE) {
@@ -1529,6 +1606,14 @@ mouse_region(bool detect_borders, bool detect_title_bar) {
         }
     }
     return ans;
+}
+
+// True if the OS window has a modal popup and the mouse is over anything
+// other than it, input to which is blocked, see Window.is_modal_popup
+static bool
+outside_modal_popup(const OSWindow *osw, const MouseRegion *r) {
+    const id_type m = modal_window_id(osw);
+    return m && (!r->window || r->window->id != m);
 }
 
 void
@@ -1604,7 +1689,8 @@ hovered_window(OSWindow **osw) {
 static void
 update_hovered_window(int mods) {
     MouseRegion r = mouse_region(true, true);
-    set_currently_hovered_window(r.window && !r.window_border && !r.in_title_bar ? r.window->id : 0, mods, false);
+    const bool hovers = r.window && !r.window_border && !r.in_title_bar && !outside_modal_popup(global_state.callback_os_window, &r);
+    set_currently_hovered_window(hovers ? r.window->id : 0, mods, false);
 }
 
 // Ends the grab of the mouse when the last button whose press was reported to
@@ -1758,8 +1844,15 @@ enter_event(int modifiers, bool cursor_moved) {
     if (global_state.redirect_mouse_handling || global_state.active_drag_in_window || global_state.tracked_drag_in_window || grab_window_id) return;
     MouseRegion r = mouse_region(false, false);
     Window *w = r.window;
-    set_currently_hovered_window(w ? w->id : 0, modifiers, cursor_moved);
+    if (outside_modal_popup(global_state.callback_os_window, &r)) {
+        set_currently_hovered_window(0, modifiers, false);
+        return;
+    }
+    const id_type hovered_window_id = w ? w->id : 0;
+    set_currently_hovered_window(hovered_window_id, modifiers, cursor_moved);
     if (!w || r.in_tab_bar || r.in_title_bar) return;
+    // Focusing a window, as for focus_follows_mouse, can raise a floating window, re-ordering the windows array
+    if (!global_state.callback_os_window || !(w = window_for_id(hovered_window_id))) return;
 
     if (handle_scrollbar_mouse(w, -1, MOVE, modifiers)) return;
 
@@ -1995,7 +2088,24 @@ mouse_event_impl(const int button, int modifiers, int action) {
     MouseRegion r = mouse_region(true, true);
     w = r.window;
     window_idx = r.window_idx;
-    set_currently_hovered_window(w && !r.window_border && !r.in_title_bar ? w->id : 0, modifiers, true);
+    if (outside_modal_popup(osw, &r) && !global_state.tab_being_dragged.id && !global_state.window_being_dragged.id && !tab_bar_selection_in_progress(osw)) {
+        // Only the modal popup gets input, drags in progress when it appeared are allowed to finish
+        set_currently_hovered_window(0, modifiers, false);
+        mouse_cursor_shape = DEFAULT_POINTER;
+        if (mouse_cursor_shape != old_cursor) set_mouse_cursor(mouse_cursor_shape);
+        if (button > -1 && action == GLFW_PRESS) call_boss(modal_input_blocked, "K", modal_window_id(osw));
+        debug("blocked by modal popup\n");
+        return;
+    }
+    const id_type hovered_window_id = w && !r.window_border && !r.in_title_bar ? w->id : 0;
+    set_currently_hovered_window(hovered_window_id, modifiers, true);
+    if (hovered_window_id) {
+        // Focusing a window, as for focus_follows_mouse, can raise a floating window, re-ordering the windows array
+        if (!(osw = global_state.callback_os_window)) return;
+        r = mouse_region(true, true);
+        w = r.window;
+        window_idx = r.window_idx;
+    }
 
     bool tab_bar_selecting = tab_bar_selection_in_progress(osw);
     if (tab_bar_selecting && ((button > -1 && action == GLFW_PRESS && !r.in_tab_bar) || (button < 0 && !osw->mouse_button_pressed[GLFW_MOUSE_BUTTON_LEFT]))) {
@@ -2010,6 +2120,28 @@ mouse_event_impl(const int button, int modifiers, int action) {
         if (tab_bar_selection_in_progress(osw)) set_mouse_cursor_when_dragging(osw->tab_bar_render_data.screen);
         else mouse_cursor_shape = POINTER_POINTER;
         debug("handled by tab bar\n");
+    } else if (
+        r.in_title_bar && r.window && r.window->float_z && !global_state.window_being_dragged.id && button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS &&
+        r.window->render_data.screen) {
+        // Floating windows are moved by dragging their title bar, which is a drag resize with no edges
+        mouse_cursor_shape = MOVE_POINTER;
+        // Starting the drag can raise the window, which reorders the windows array, so do not use r.window after it
+        const id_type window_id = r.window->id;
+        RAII_PyObject(
+            retval,
+            PyObject_CallMethod(
+                global_state.boss,
+                "drag_resize_start",
+                "iddKII",
+                0,
+                osw->mouse_x,
+                osw->mouse_y,
+                window_id,
+                r.window->render_data.screen->cell_size.width,
+                r.window->render_data.screen->cell_size.height));
+        if (retval == NULL) PyErr_Print();
+        else if (PyObject_IsTrue(retval)) global_state.active_drag_resize = window_id;
+        debug("float move started\n");
     } else if ((r.in_title_bar && r.window) || global_state.window_being_dragged.id) {
         mouse_cursor_shape = POINTER_POINTER;
         Window *tw = r.window;
@@ -2028,6 +2160,8 @@ mouse_event_impl(const int button, int modifiers, int action) {
             else mouse_cursor_shape = EW_RESIZE_POINTER;
         } else if (r.window_border & (TOP_EDGE | BOTTOM_EDGE)) mouse_cursor_shape = NS_RESIZE_POINTER;
         if (w && button == GLFW_MOUSE_BUTTON_LEFT && w->render_data.screen) {
+            // Starting the drag can raise a floating window, which reorders the windows array, so do not use w after it
+            const id_type window_id = w->id;
             RAII_PyObject(
                 retval,
                 PyObject_CallMethod(
@@ -2037,14 +2171,14 @@ mouse_event_impl(const int button, int modifiers, int action) {
                     r.window_border,
                     osw->mouse_x,
                     osw->mouse_y,
-                    w->id,
+                    window_id,
                     w->render_data.screen->cell_size.width,
                     w->render_data.screen->cell_size.height));
             if (retval == NULL) {
                 PyErr_Print();
                 return;
             }
-            if (PyObject_IsTrue(retval)) global_state.active_drag_resize = w->id;
+            if (PyObject_IsTrue(retval)) global_state.active_drag_resize = window_id;
         }
     } else if (w) {
         debug("grabbed: %d\n", w->render_data.screen->modes.mouse_tracking_mode != 0);
@@ -2255,21 +2389,45 @@ dispatch_mapped_scroll_axis(OSWindow *osw, Window *w, const GLFWScrollEvent *ev,
     return true;
 }
 
+// The mapped actions can run Python code that re-allocates the arrays of
+// windows and OS windows. osw is always global_state.callback_os_window which
+// is kept valid across such re-allocations, so look it and the window up again.
+static bool
+refetch_after_mapped_scroll(id_type os_window_id, id_type window_id, OSWindow **osw, Window **w) {
+    *osw = global_state.callback_os_window;
+    *w = NULL;
+    if (!*osw || (*osw)->id != os_window_id) {
+        *osw = NULL;
+        return false;
+    }
+    *w = window_for_id(window_id);
+    return *w != NULL;
+}
+
 // Returns true if either axis of the scroll event is mapped, in which case the
-// whole event is consumed.
+// whole event is consumed and the mapped gesture state of the OS window is
+// updated. Note that osw and w must not be used after this function returns
+// true as the mapped actions can run Python code that re-allocates the arrays
+// they point into.
 static bool
 dispatch_mapped_scroll(OSWindow *osw, Window *w, const GLFWScrollEvent *ev, int mods, bool grabbed) {
+    const id_type os_window_id = osw->id, window_id = w->id;
     // A partial step does not carry over to a different window, modifiers or mouse mode
-    if (osw->scroll.mapped_window_id != w->id || osw->scroll.mapped_modifiers != mods || osw->scroll.mapped_grabbed != grabbed)
+    if (osw->scroll.mapped_window_id != window_id || osw->scroll.mapped_modifiers != mods || osw->scroll.mapped_grabbed != grabbed)
         osw->scroll.mapped_pending_pixels_x = osw->scroll.mapped_pending_pixels_y = 0;
     // Both axes are always dispatched, so that a diagonal gesture can fire both
     const bool consumed_y = ev->y_offset != 0.0 && dispatch_mapped_scroll_axis(osw, w, ev, true, mods, grabbed);
-    const bool consumed_x = ev->x_offset != 0.0 && dispatch_mapped_scroll_axis(osw, w, ev, false, mods, grabbed);
+    if (consumed_y) refetch_after_mapped_scroll(os_window_id, window_id, &osw, &w);
+    const bool consumed_x = osw && w && ev->x_offset != 0.0 && dispatch_mapped_scroll_axis(osw, w, ev, false, mods, grabbed);
     if (!consumed_x && !consumed_y) return false;
-    osw->scroll.mapped_window_id = w->id;
-    osw->scroll.mapped_modifiers = mods;
-    osw->scroll.mapped_grabbed = grabbed;
-    osw->scroll.mapped_last_event_at = monotonic();
+    refetch_after_mapped_scroll(os_window_id, window_id, &osw, &w);
+    if (osw) {
+        osw->scroll.mapped_window_id = window_id;
+        osw->scroll.mapped_modifiers = mods;
+        osw->scroll.mapped_grabbed = grabbed;
+        osw->scroll.mapped_last_event_at = monotonic();
+        osw->scroll.mapped_gesture = true;
+    }
     return true;
 }
 
@@ -2484,8 +2642,8 @@ scroll_event_in_window(OSWindow *osw, Window *w, const GLFWScrollEvent *ev, unsi
     if (ev->momentum_type == GLFW_NO_MOMENTUM_DATA) {
         const bool grabbed = screen->modes.mouse_tracking_mode != NO_TRACKING;
         const int mods = ev->keyboard_modifiers & MOUSE_MAPPING_MODS_MASK;
-        if (dispatch_mapped_scroll(osw, w, ev, mods, grabbed)) osw->scroll.mapped_gesture = true;
-        else if (osw->scroll.mapped_gesture) {
+        if (dispatch_mapped_scroll(osw, w, ev, mods, grabbed)) return;
+        if (osw->scroll.mapped_gesture) {
             osw->scroll.mapped_gesture = continues_mapped_gesture(osw, w, ev, mods, grabbed);
             // The gesture now extends to this event, so the next one is timed from here
             if (osw->scroll.mapped_gesture) osw->scroll.mapped_last_event_at = monotonic();
@@ -2574,6 +2732,9 @@ scroll_event(const GLFWScrollEvent *ev) {
     if (gw) {
         w = gw;
         r.in_tab_bar = false;
+    } else if (outside_modal_popup(osw, &r)) {
+        debug("scroll blocked by modal popup\n");
+        return;
     }
     // Programs are told only about events in their window
     const bool in_reporting_area = gw || (w && w == r.window && !r.in_title_bar && !pointer_over_scrollbar(w));
@@ -3063,8 +3224,15 @@ send_mock_scroll_event_to_window(PyObject *self UNUSED, PyObject *args) {
         return NULL;
     Window *w = PyCapsule_GetPointer(capsule, "Window");
     if (!w) return NULL;
-    // Scroll state is per OS window, mock windows share this one
+    // Scroll state is per OS window, mock windows share this one. The window is
+    // put in a tab of it so that it can be looked up by id, as for real windows.
     static OSWindow osw = {0};
+    Tab tab = {.windows = w, .num_windows = 1};
+    osw.tabs = &tab;
+    osw.num_tabs = 1;
+    osw.active_tab = 0;
+    OSWindow *saved_callback_os_window = global_state.callback_os_window;
+    global_state.callback_os_window = &osw;
     ev.offset_type = offset_type;
     ev.momentum_type = momentum_type;
     ev.source = source;
@@ -3074,7 +3242,100 @@ send_mock_scroll_event_to_window(PyObject *self UNUSED, PyObject *args) {
     ev.unscaled.y = ev.y_offset;
     ev.timestamp = w->render_data.screen->mouse_events.clock_origin + timestamp_us * 1000;
     scroll_event_in_window(&osw, w, &ev, w->render_data.screen->cell_size.width, w->render_data.screen->cell_size.height);
+    global_state.callback_os_window = saved_callback_os_window;
+    osw.tabs = NULL;
+    osw.num_tabs = 0;
     Py_RETURN_NONE;
+}
+
+static PyObject *
+test_window_under_mouse(PyObject *self UNUSED, PyObject *args) {
+    // Find the window under the mouse, using mouse_region(), in a mock tab.
+    // windows is a sequence of (id, float_z, left, top, right, bottom,
+    // space_left, space_top, space_right, space_bottom) in the order of the
+    // windows array, rects a sequence of (left, top, right, bottom, border_type,
+    // horizontal, owner, is_frame) border rects. Returns the id of the window under the mouse,
+    // zero if none, the edges of the window border the mouse is over and
+    // whether input there is blocked by the modal popup modal_window_id, if any.
+    Screen *screen;
+    PyObject *wspec, *rspec;
+    unsigned viewport_width, viewport_height;
+    double x, y;
+    id_type modal_window_id = 0;
+    if (!PyArg_ParseTuple(args, "O!OOIIdd|K", &Screen_Type, &screen, &wspec, &rspec, &viewport_width, &viewport_height, &x, &y, &modal_window_id)) return NULL;
+    RAII_PyObject(wseq, PySequence_Fast(wspec, "windows must be a sequence"));
+    if (!wseq) return NULL;
+    RAII_PyObject(rseq, PySequence_Fast(rspec, "rects must be a sequence"));
+    if (!rseq) return NULL;
+    const Py_ssize_t num_windows = PySequence_Fast_GET_SIZE(wseq), num_rects = PySequence_Fast_GET_SIZE(rseq);
+    RAII_ALLOC(Window, windows, calloc(MAX(1, num_windows), sizeof(Window)));
+    RAII_ALLOC(BorderRect, rects, calloc(MAX(1, num_rects), sizeof(BorderRect)));
+    if (!windows || !rects) return PyErr_NoMemory();
+    for (Py_ssize_t i = 0; i < num_windows; i++) {
+        Window *w = windows + i;
+        WindowGeometry *g = &w->render_data.geometry;
+        if (!PyArg_ParseTuple(
+                PySequence_Fast_GET_ITEM(wseq, i),
+                "KIIIIIIIII",
+                &w->id,
+                &w->float_z,
+                &g->left,
+                &g->top,
+                &g->right,
+                &g->bottom,
+                &g->spaces.left,
+                &g->spaces.top,
+                &g->spaces.right,
+                &g->spaces.bottom))
+            return NULL;
+        w->visible = true;
+        w->render_data.screen = screen;
+    }
+    for (Py_ssize_t i = 0; i < num_rects; i++) {
+        BorderRect *r = rects + i;
+        int horizontal, is_frame;
+        if (!PyArg_ParseTuple(
+                PySequence_Fast_GET_ITEM(rseq, i),
+                "IIIILpKp",
+                &r->px.left,
+                &r->px.top,
+                &r->px.right,
+                &r->px.bottom,
+                &r->border_type,
+                &horizontal,
+                &r->owner,
+                &is_frame))
+            return NULL;
+        r->horizontal = horizontal;
+        r->is_frame = is_frame;
+    }
+    Tab tab = {.windows = windows, .num_windows = (unsigned)num_windows, .modal_window_id = modal_window_id};
+    tab.border_rects.rect_buf = rects;
+    tab.border_rects.num_border_rects = tab.border_rects.num_base_rects = (unsigned)num_rects;
+    for (Py_ssize_t i = 0; i < num_rects; i++) {
+        if (rects[i].owner) {
+            tab.border_rects.num_base_rects = (unsigned)i;
+            break;
+        }
+    }
+    struct {
+        FONTS_DATA_HEAD
+    } fonts = {.logical_dpi_x = 72, .logical_dpi_y = 72, .fcm = {.cell_width = 10, .cell_height = 20}};
+    OSWindow osw = {
+        .tabs = &tab,
+        .num_tabs = 1,
+        .has_too_few_tabs = true,
+        .fonts_data = (FONTS_DATA_HANDLE)&fonts,
+        .viewport_width = viewport_width,
+        .viewport_height = viewport_height,
+        .mouse_x = x,
+        .mouse_y = y};
+    OSWindow *saved = global_state.callback_os_window;
+    global_state.callback_os_window = &osw;
+    MouseRegion r = mouse_region(true, true);
+    const bool blocked = outside_modal_popup(&osw, &r);
+    global_state.callback_os_window = saved;
+    return Py_BuildValue("KIO", r.window ? r.window->id : 0, (unsigned)r.window_border, blocked ? Py_True : Py_False);
 }
 
 static PyMethodDef module_methods[] = {
@@ -3087,6 +3348,7 @@ static PyMethodDef module_methods[] = {
     METHODB(send_mock_scroll_event_to_window, METH_VARARGS),
     METHODB(send_mock_mouse_events, METH_VARARGS),
     METHODB(mock_mouse_selection, METH_VARARGS),
+    METHODB(test_window_under_mouse, METH_VARARGS),
     {NULL, NULL, 0, NULL} /* Sentinel */
 };
 

@@ -212,21 +212,34 @@ public struct KittyWindow {
     public bool is_alternate_screen; // true if the window is showing the alternate screen
     public bool is_command_running;  // true while a command is running, requires shell integration
     public bool is_last_bell_window; // true if the most recent bell was in this window
+    public bool is_floating;         // true for floating windows, which are drawn over the other windows
+    // The area covered by the window, in UV co-ordinates, as for geometry. For
+    // floating windows, this extends up to the outer edge of their border, their
+    // margin is transparent. For other windows it is the area including padding.
+    public float4 frame;
 
     // Whether pos (UV co-ordinates) is inside the contents of this window, or,
-    // if include_padding is true, inside the area including the padding.
+    // if include_padding is true, inside the area including the padding, which,
+    // for floating windows, does not include their transparent margin.
     public bool
     contains(float2 pos, bool include_padding = false) {
         float2 lo = geometry.xy, hi = geometry.xy + geometry.zw;
         if (include_padding) {
-            lo -= padding.xy;
-            hi += padding.zw;
+            if (is_floating) {
+                lo = frame.xy;
+                hi = frame.xy + frame.zw;
+            } else {
+                lo -= padding.xy;
+                hi += padding.zw;
+            }
         }
         return all(pos >= lo) && all(pos < hi);
     }
 }
 
-// The visible windows in the active tab. Loop over them with:
+// The visible windows in the active tab, in the order they are drawn, bottom to
+// top: the windows that are not floating first and then the floating windows,
+// which can overlap the windows below them. Loop over them with:
 //   for (uint i = 0; i < t.windows.count; i++) { KittyWindow w = t.windows.get(i); ... }
 // or use window_at() to find the window at a position.
 public struct KittyWindows {
@@ -255,6 +268,14 @@ public struct KittyWindows {
         return float4(edges.x / size.x, 1.f - edges.w / size.y, (edges.z - edges.x) / size.x, (edges.w - edges.y) / size.y);
     }
 
+    // The area covered by window idx, as KittyWindow.frame
+    public float4
+    frame(uint idx) {
+        float4 edges = float4(texel(idx, 12), texel(idx, 13), texel(idx, 14), texel(idx, 15));
+        float2 size = max(float2(viewport_size_pixels), float2(1.f));
+        return float4(edges.x / size.x, 1.f - edges.w / size.y, (edges.z - edges.x) / size.x, (edges.w - edges.y) / size.y);
+    }
+
     // The padding of window idx, as KittyWindow.padding
     public float4
     padding(uint idx) {
@@ -268,6 +289,7 @@ public struct KittyWindows {
         KittyWindow w;
         w.geometry = geometry(idx);
         w.padding = padding(idx);
+        w.frame = frame(idx);
         uint flags = texel(idx, 8);
         w.progress_state = flags & 7u;
         w.previous_progress_state = (flags >> 7) & 7u;
@@ -275,6 +297,7 @@ public struct KittyWindows {
         w.is_alternate_screen = (flags & (1u << 4)) != 0u;
         w.is_command_running = (flags & (1u << 5)) != 0u;
         w.is_last_bell_window = (flags & (1u << 6)) != 0u;
+        w.is_floating = (flags & (1u << 10)) != 0u;
         uint percents = texel(idx, 9);
         w.progress = float(percents & 0xffu) / 100.f;
         w.previous_progress = float((percents >> 8) & 0xffu) / 100.f;
@@ -285,21 +308,63 @@ public struct KittyWindows {
         return w;
     }
 
+    // Whether window idx is a floating window, as KittyWindow.is_floating
+    public bool
+    is_floating(uint idx) {
+        return (texel(idx, 8) & (1u << 10)) != 0u;
+    }
+
+    // Whether window idx is the active window, as KittyWindow.is_active
+    public bool
+    is_active(uint idx) {
+        return (texel(idx, 8) & (1u << 3)) != 0u;
+    }
+
+    // Whether pos (UV co-ordinates) is inside window idx, as KittyWindow.contains()
+    public bool
+    contains(uint idx, float2 pos, bool include_padding = false) {
+        float4 g = include_padding && is_floating(idx) ? frame(idx) : geometry(idx);
+        float2 lo = g.xy, hi = g.xy + g.zw;
+        if (include_padding && !is_floating(idx)) {
+            float4 p = padding(idx);
+            lo -= p.xy;
+            hi += p.zw;
+        }
+        return all(pos >= lo) && all(pos < hi);
+    }
+
+    // Whether pos (UV co-ordinates) is covered by a floating window drawn over the
+    // active window, up to the outer edge of its border, its margin is transparent. Effects belonging to the active
+    // window, such as cursor trails, should not be drawn at such positions, so that
+    // they look like they are below those floating windows, like the active window.
+    // The windows are treated as rectangles, ignoring rounded corners.
+    public bool
+    covers_active_window(float2 pos) {
+        // Floating windows are drawn after all other windows, so the windows
+        // above the active window are the floating windows after it
+        bool after_active = false;
+        for (uint i = 0; i < count; i++) {
+            if (after_active) {
+                if (is_floating(i) && contains(i, pos, true)) return true;
+            } else if (is_active(i)) after_active = true;
+        }
+        return false;
+    }
+
     // The index of the window containing pos (UV co-ordinates), or -1 if there
     // is none. With include_padding, the area around the window contents, as
-    // described by KittyWindow.padding, counts too. This checks every window,
+    // described by KittyWindow.padding, counts too, for floating windows, up to
+    // the outer edge of their border. Floating windows, including the area around
+    // their contents up to the outer edge of their border, hide the windows below
+    // them, so the topmost window at pos is returned, their margin is transparent. This checks every window,
     // so it is best called once per pixel, using get() on the result.
     public int
     window_at(float2 pos, bool include_padding = false) {
-        for (uint i = 0; i < count; i++) {
-            float4 g = geometry(i);
-            float2 lo = g.xy, hi = g.xy + g.zw;
-            if (include_padding) {
-                float4 p = padding(i);
-                lo -= p.xy;
-                hi += p.zw;
-            }
-            if (all(pos >= lo) && all(pos < hi)) return int(i);
+        for (uint j = count; j > 0; j--) {
+            uint i = j - 1;
+            if (contains(i, pos, include_padding)) return int(i);
+            // The area around the contents of a floating window, up to the outer edge of its border, hides the windows below it too
+            if (!include_padding && is_floating(i) && contains(i, pos, true)) return -1;
         }
         return -1;
     }

@@ -318,7 +318,7 @@ class TestSmoothScroll(BaseTest):
             for x in (2, 3):
                 self.assertIsNone(cell(s, x, y)['mcd'], (x, y))
 
-        # A blank row entering next to a char tears it
+        # A char crossing the bottom edge is removed when scrolling
         s = self.create_screen(cols=10, lines=6)
         self.assertTrue(s.smooth_scroll_define(1, 0, 1, 10, 4))
         s.cursor_position(4, 3)
@@ -331,10 +331,19 @@ class TestSmoothScroll(BaseTest):
         s.cursor_position(2, 3)
         multicell(s, 'A', scale=2)
         ae(s.smooth_scroll(1, 1), 1)  # top row of the char in the overflow buffer
-        s.smooth_scroll_remove(1)  # discarding it tears the char
-        for y in range(6):
-            for x in (2, 3):
-                self.assertIsNone(cell(s, x, y)['mcd'], (x, y))
+        s.smooth_scroll_remove(1)  # discarding it keeps the bottom row of the char, partially drawn
+        ae([(cell(s, x, 1)['x'], cell(s, x, 1)['y'], cell(s, x, 1)['text']) for x in (2, 3)], [(0, 1, ''), (1, 1, '')])
+        self.assertIsNone(cell(s, 2, 0)['mcd'])
+        # as is the remaining row when a blank row enters next to it
+        s = self.create_screen(cols=10, lines=6)
+        self.assertTrue(s.smooth_scroll_define(1, 0, 1, 10, 5, 1))
+        s.cursor_position(2, 3)
+        multicell(s, 'A', scale=2)
+        ae(s.smooth_scroll(1, 2 * H), 2)  # the top row of the char dropped from the overflow buffer
+        ae(s.smooth_scroll(1, -H), -1)  # its bottom row restored, with a blank row above it
+        ae(s.smooth_scroll(1, -H), -1)
+        ae([(cell(s, x, 2)['x'], cell(s, x, 2)['y']) for x in (2, 3)], [(0, 1), (1, 1)])
+        self.assertIsNone(cell(s, 2, 1)['mcd'])
 
         # With the scrollback as the overflow buffer chars split into it are kept
         s = self.create_screen(cols=10, lines=6, scrollback=10)
@@ -346,6 +355,89 @@ class TestSmoothScroll(BaseTest):
         ae(s.historybuf.count, 1)
         s.smooth_scroll_remove(1)
         ae(cell(s, 2, 0)['y'], 1)
+
+    def test_smooth_scroll_draw_parts(self):
+        # Programs draw only the cells of multicell chars that move into a
+        # region, using the keys of the text sizing protocol for drawing part
+        # of a char, see docs/smooth-scrolling-protocol.rst
+        ae = self.ae
+        W = 10
+
+        def cells(s, y, xs):
+            ans = []
+            for x in xs:
+                c = s.cpu_cells(y, x)
+                ans.append(None if c['mcd'] is None else (c['x'], c['y']))
+            return ans
+
+        def draw_at(s, y, x, *a, **kw):
+            s.cursor_position(y + 1, x + 1)
+            multicell(s, *a, **kw)
+
+        complete = [[(0, 0), (1, 0)], [(0, 1), (1, 1)]]
+
+        # A double sized char scrolled into a region from below, row by row,
+        # does not overwrite the status bar below the region
+        s = self.create_screen(cols=6, lines=6)
+        s.cursor_position(5, 1)
+        s.draw('STATUS')
+        self.assertTrue(s.smooth_scroll_define(1, 0, 0, 6, 4, 2, True))
+        ae(s.smooth_scroll(1, H), 1)
+        draw_at(s, 3, 0, 'A', width=1, scale=2, part=(0, 0, 0, 1))
+        ae(s.smooth_scroll(1, H), 1)
+        ae(cells(s, 2, range(2)), complete[0])  # the top row of the char is kept as it moves up
+        draw_at(s, 3, 0, 'A', width=1, scale=2, part=(0, 1, 0, 1))
+        ae([cells(s, y, range(2)) for y in (2, 3)], complete)
+        ae(str(s.line(4)), 'STATUS')
+        # the partially visible row below the region can be drawn again
+        # without affecting the row of the char in the region
+        ae(s.smooth_scroll(1, -5), -1)
+        ae(region(s)['offset'], -15)
+        ae(s.smooth_scroll(1, H - 15), 1)
+        s.cursor.bold = True
+        draw_at(s, 3, 0, 'A', width=1, scale=2, part=(0, 1, 0, 1))
+        ae(s.smooth_scroll(1, -(H - 15)), -1)
+        ae(cells(s, 3, range(2)), complete[0])
+        ae(s.smooth_scroll_overflow(1, False)[0], '')
+        ae(s.smooth_scroll(1, 5), 1)
+        ae([cells(s, y, range(2)) for y in (2, 3)], complete)
+        ae((s.line(2).cursor_from(0).bold, s.line(3).cursor_from(0).bold), (False, True))
+        ae(str(s.line(4)), 'STATUS')
+
+        # The char scrolled out of the top of the region, beyond its capacity,
+        # and back into it, row by row
+        for i in range(5):
+            ae(s.smooth_scroll(1, H), 1)
+        ae(region(s)['num_before'], 2)  # a blank row and the bottom row of the char, its top row was dropped
+        ae(s.smooth_scroll(1, -2 * H), -2)
+        ae(cells(s, 0, range(2)), complete[1])  # the bottom row of the char is kept alone
+        ae(region(s)['num_before'], 0)
+        ae(s.smooth_scroll(1, -H), -1)
+        ae(cells(s, 1, range(2)), complete[1])  # and kept when a blank row moves in above it
+        draw_at(s, 0, 0, 'A', width=1, scale=2, part=(0, 0, 0, 1))  # the program draws the row that moved in
+        ae([cells(s, y, range(2)) for y in (0, 1)], complete)
+        ae(str(s.line(4)), 'STATUS')
+
+        # A wide char scrolled into a horizontally scrolling region, column by
+        # column, does not overwrite the cells to its right
+        s = self.create_screen(cols=6, lines=1)
+        s.cursor_position(1, 5)
+        s.draw('ZZ')
+        self.assertTrue(s.smooth_scroll_define(1, 0, 0, 4, 1, 1, False, True))
+        ae(s.smooth_scroll(1, W), 1)
+        draw_at(s, 0, 3, '好', width=2, part=(0, 0, 1, 0))
+        ae((s.cursor.x, cells(s, 0, range(6))), (4, [None, None, None, (0, 0), None, None]))
+        ae(s.smooth_scroll(1, W), 1)
+        draw_at(s, 0, 3, '好', width=2, part=(1, 0, 1, 0))
+        ae(cells(s, 0, range(6)), [None, None, (0, 0), (1, 0), None, None])
+        ae(str(s.line(0)), '  好ZZ')
+        # and out of its left edge, beyond its capacity, and back into it
+        ae(s.smooth_scroll(1, 4 * W), 4)
+        ae(s.smooth_scroll(1, -W), -1)
+        ae(cells(s, 0, range(2)), [(1, 0), None])
+        ae(s.smooth_scroll(1, -W), -1)
+        draw_at(s, 0, 0, '好', width=2, part=(0, 0, 1, 0))
+        ae(str(s.line(0)), '好  ZZ')
 
     def test_smooth_scroll_gc(self):
         ae = self.ae
@@ -730,7 +822,7 @@ class TestSmoothScroll(BaseTest):
         ae(s.smooth_scroll(1, 1), 1)
         ae(s.smooth_scroll_overflow(1, True), ('好', ''))
         ae((cell(s, 2, 1)['x'], cell(s, 2, 1)['mcd']['width']), (1, 2))
-        ae(str(s.line(1)), '  xy')
+        ae(str(s.line(1)), '  好xy')  # the text of a split char is in its first cell present
         # and restored when scrolling back
         ae(s.smooth_scroll(1, -1), -1)
         ae((cell(s, 2, 1)['x'], cell(s, 3, 1)['x']), (0, 1))
@@ -747,27 +839,28 @@ class TestSmoothScroll(BaseTest):
         ae(s.smooth_scroll(1, -2 * W), -2)
         ae(str(s.line(1)), '    好')
         ae(s.smooth_scroll(1, -1), -1)
-        ae(s.smooth_scroll_overflow(1, False), ('', ''))  # the char is followed by blank cells, nearest first
+        ae(s.smooth_scroll_overflow(1, False), ('好', ''))  # the right half of the char, the nearest first
         ae(cell(s, 5, 1)['x'], 0)
         ae(s.smooth_scroll(1, 2 * W), 3)
         s = setup()
         ae(s.smooth_scroll(1, -3 * W), -3)
         ae(cell(s, 5, 1)['x'], 0)
-        ae(s.smooth_scroll_overflow(1, False)[0], '')  # the right half of the char
+        ae(s.smooth_scroll_overflow(1, False)[0], '好')  # the right half of the char
         s.cursor_position(2, 6)
         s.draw('Z')
         self.assertIsNone(cell(s, 5, 1)['mcd'])
         ae(s.smooth_scroll(1, 1), 1)
         self.assertIsNone(cell(s, 5, 1)['mcd'])
 
-        # A char whose other half was dropped from the overflow buffer is torn
+        # A char whose other half was dropped from the overflow buffer is kept
         # when a blank column enters next to it
         s = setup()
         ae(s.smooth_scroll(1, 2 * W), 2)  # both halves moved out, the left half dropped
         ae(s.smooth_scroll(1, -W), -1)
         ae(cell(s, 2, 1)['x'], 1)
         ae(s.smooth_scroll(1, -W), -1)
-        self.assertIsNone(cell(s, 3, 1)['mcd'])
+        ae(cell(s, 3, 1)['x'], 1)
+        self.assertIsNone(cell(s, 2, 1)['mcd'])
 
         # Wide chars crossing the edges into cells outside the rectangle are removed
         s = self.create_screen(cols=10, lines=4)
@@ -810,7 +903,7 @@ class TestSmoothScroll(BaseTest):
         ae(s.smooth_scroll(1, 2 * W), 2)
         s.cursor_position(1, 2)
         s.draw('́')
-        ae(str(s.line(0)), 'abcdefg')
+        ae(str(s.line(0)), 'Xabcdefg')  # the text of the split char is in its first cell present
         ae([cell(s, x, 0)['text'] for x in range(1, 3)], ['a', 'b'])
         ae(s.smooth_scroll(1, -2 * W), -2)
         ae(str(s.line(0)), 'Xabcdefg')
@@ -841,7 +934,7 @@ class TestSmoothScroll(BaseTest):
         ae(s.smooth_scroll(1, W), 1)
         s.cursor_position(1, 2)
         s.draw('︎')
-        ae(str(s.line(0)), 'abc')
+        ae(str(s.line(0)), '⌚abc')
         ae((cell(s, 0, 0)['x'], cell(s, 0, 0)['mcd']['width']), (1, 2))
         ae(s.smooth_scroll(1, -W), -1)
         ae(str(s.line(0)), '⌚abc')
@@ -851,9 +944,9 @@ class TestSmoothScroll(BaseTest):
         self.assertTrue(s.smooth_scroll_define(1, 0, 1, 20, 2, 1, False, True))
         ae(s.smooth_scroll(1, W), 1)
         s.detect_url(3, 0)
-        # the URL continues over the char, as when it is complete, only the
-        # text of its first cell, which is in the overflow buffer, is missing
-        ae(''.join(s.text_for_marked_url()), 'http://exampleabcdefabc')
+        # the URL continues over the char, as when it is complete, whose text
+        # is in its first cell present
+        ae(''.join(s.text_for_marked_url()), 'http://exampleabcdef⌚abc')
 
         # A selection starting on a split char does not extend to the cells
         # before it, outside the region, which are not part of the char
@@ -863,7 +956,7 @@ class TestSmoothScroll(BaseTest):
         ae(s.smooth_scroll(1, W), 1)
         s.start_selection(2, 0)
         s.update_selection(3, 0)
-        ae(s.text_for_selection(False, False), ('c',))
+        ae(s.text_for_selection(False, False), ('好c',))  # the text of the split char is in its first cell present
 
         # A multiline char with its lower row in the overflow buffer below a vertically scrolled region
         s = self.create_screen(cols=10, lines=4)
@@ -1113,3 +1206,157 @@ class TestSmoothScroll(BaseTest):
         ae(reply('a=q:e=d:p=2'), f'\x1b]{SMOOTH_SCROLL_CODE};a=q:e=d\x1b\\')
         reply('a=d:i=1:p=2')
         ae(s.smooth_scroll_regions(), ())
+
+    def test_smooth_scroll_absolute(self):
+        import random
+
+        from kitty.fast_data_types import SMOOTH_SCROLL_CODE
+
+        ae = self.ae
+
+        def state(s):
+            r = region(s)
+            return lines(s), r['offset'], r['num_before'], r['num_after'], s.smooth_scroll_overflow(1, True), s.smooth_scroll_overflow(1, False)
+
+        # Scrolling to absolute positions is the same as scrolling by the
+        # differences between them, including for regions using the scrollback,
+        # whose shifts are capped
+        rng = random.Random(1234)
+        for horizontal, rect, start in ((False, (1, 1, 7, 5), 0), (True, (1, 1, 7, 5), -30), (False, (0, 0, 8, 4), 3 * H)):
+            rel, ab = self.create_screen(cols=8, lines=6, scrollback=20), self.create_screen(cols=8, lines=6, scrollback=20)
+            for s in (rel, ab):
+                fill(s)
+                self.assertTrue(s.smooth_scroll_define(1, *rect, 2, False, horizontal, start))
+            ae(region(ab)['uses_history'], rect[0] == 0)
+            pos = start
+            for i in range(200):
+                d = rng.choice((rng.randint(-25, 25), rng.randint(-90, 90), 0))
+                pos += d
+                ae(rel.smooth_scroll(1, d), ab.smooth_scroll_to(1, pos), (horizontal, i, d))
+                ae(state(rel), state(ab), (horizontal, i, d))
+                ae((region(rel)['position'], region(rel)['first_row']), (region(ab)['position'], region(ab)['first_row']))
+                ae(rel.historybuf.count, ab.historybuf.count)
+            ae(region(ab)['position'], pos)
+
+        # Scrolling to an absolute position restores the offset the program
+        # expects after the terminal reset it
+        s = self.create_screen(cols=4, lines=6)
+        fill(s)
+        self.assertTrue(s.smooth_scroll_define(1, 0, 1, 4, 4))
+        ae(s.smooth_scroll(1, 5), 1)
+        ae((region(s)['offset'], region(s)['position'], region(s)['first_row']), (H - 5, 5, 1))
+        parse_bytes(s, b'\x1b[2J')
+        ae(region(s)['offset'], 0)
+        ae(s.smooth_scroll_to(1, 5), 0)
+        ae(region(s)['offset'], H - 5)
+        # and the rows move exactly as the program calculated from the offset
+        # it expected, here backwards by one row to an offset of -3
+        parse_bytes(s, b'\x1b[2J')
+        ae(s.smooth_scroll_to(1, 3), -1)
+        ae((region(s)['offset'], region(s)['first_row']), (-3, 0))
+        parse_bytes(s, b'\x1b[2J')
+        ae(s.smooth_scroll_to(1, H + 3), 2)
+        ae((region(s)['offset'], region(s)['first_row']), (H - 3, 2))
+        # The position a region is defined with sets the row of content at its top
+        self.assertTrue(s.smooth_scroll_define(1, 0, 1, 4, 4, 1, False, False, 2 * H))
+        ae((region(s)['position'], region(s)['first_row'], region(s)['offset']), (2 * H, 2, 0))
+        ae(s.smooth_scroll_to(1, 2 * H + 5), 1)
+        ae(region(s)['offset'], H - 5)
+        ae(s.smooth_scroll_to(1, 2 * H), -1)
+        ae(region(s)['offset'], 0)
+        self.assertTrue(s.smooth_scroll_define(1, 0, 1, 4, 4, 1, False, False, -2 * H))
+        ae((region(s)['first_row'], region(s)['offset']), (-2, 0))
+        ae(s.smooth_scroll_to(1, -H - 5), 1)
+        ae(region(s)['offset'], 5)
+        # The position must be at the start of a row (column) and in range,
+        # invalid definitions leave the existing region unchanged
+        for bad in (-H - 5, 1, 2**31, -(2**31)):
+            self.assertFalse(s.smooth_scroll_define(1, 0, 1, 4, 4, 1, False, False, bad), bad)
+        ae(region(s)['position'], -H - 5)
+        self.assertIsNone(s.smooth_scroll_to(2, 0))
+        # Positions are clamped
+        s.smooth_scroll_to(1, 2**63 - 1)
+        ae(region(s)['position'], 2**31 - 1)
+        ae(region(s)['offset'], (region(s)['first_row'] * H) - (2**31 - 1))
+        s.smooth_scroll(1, 100)
+        ae(region(s)['position'], 2**31 - 1)
+
+        # Recovering from other resets: moving the lines of the screen does
+        # not change the position, the program has to draw the region again,
+        # but the offset is restored, for vertical and horizontal regions
+        for horizontal, reset in ((False, b'\x1b[S'), (False, b'\x1b[3;1H\x1b[L'), (True, b'\x1b[3;3H\x1b[@'), (True, b'\x1b[2J')):
+            s = self.create_screen(cols=6, lines=6)
+            fill(s)
+            h = 10 if horizontal else H  # the cell width and height used by create_screen()
+            self.assertTrue(s.smooth_scroll_define(1, 1, 1, 5, 5, 1, False, horizontal))
+            ae(s.smooth_scroll_to(1, 3 * h + 4), 4)
+            before = region(s)['offset'], region(s)['first_row']
+            parse_bytes(s, reset)
+            ae(region(s)['offset'], 0, reset)
+            ae(s.smooth_scroll_to(1, 3 * h + 4), 0)
+            ae((region(s)['offset'], region(s)['first_row']), before, reset)
+            ae(s.smooth_scroll_to(1, 3 * h + 1), -1)
+            ae(region(s)['offset'], -1)
+
+        # Scrolling the screen into the scrollback moves the top row of a
+        # region using it into the scrollback, as if it was scrolled by a row
+        s = self.create_screen(cols=4, lines=5, scrollback=10)
+        fill(s)
+        self.assertTrue(s.smooth_scroll_define(1, 0, 0, 4, 3))
+        ae(s.smooth_scroll(1, 5), 1)
+        parse_bytes(s, b'\x1b[5H\n')
+        ae((region(s)['position'], region(s)['first_row'], region(s)['offset']), (H + 5, 2, H - 5))
+        ae(s.smooth_scroll_to(1, H + 5), 0)
+        ae(region(s)['offset'], H - 5)
+        # a negative offset is reset to zero and restored by the next absolute scroll
+        ae(s.smooth_scroll_to(1, H + 2), -1)
+        ae(region(s)['offset'], -2)
+        parse_bytes(s, b'\x1b[5H\n')
+        ae((region(s)['position'], region(s)['first_row'], region(s)['offset']), (2 * H + 2, 2, 0))
+        ae(s.smooth_scroll_to(1, 2 * H + 2), 0)
+        ae(region(s)['offset'], -2)
+
+        # The escape codes
+        s = self.create_screen(cols=10, lines=6)
+        prefix = f'\x1b]{SMOOTH_SCROLL_CODE};a=q'
+
+        def cmd(payload):
+            parse_bytes(s, f'\x1b]{SMOOTH_SCROLL_CODE};{payload}\x1b\\'.encode())
+
+        def reply(payload):
+            s.callbacks.clear()
+            cmd(payload)
+            return s.callbacks.wtcbuf.decode()
+
+        fill(s)
+        cmd('a=d:i=1:y=2:h=3:k=2:P=40')
+        ae((region(s)['position'], region(s)['first_row']), (40, 2))
+        cmd('a=d:i=1:y=2:h=3:k=2:P=41')  # not at the start of a row
+        ae(region(s)['position'], 40)
+        cmd('a=s:i=1:P=45')
+        ae((region(s)['position'], region(s)['offset']), (45, H - 5))
+        cmd('a=s:i=1:P=0:d=7')  # P takes precedence over d
+        ae((region(s)['position'], region(s)['offset']), (0, 0))
+        cmd('a=s:i=1:P=-3')
+        ae((region(s)['position'], region(s)['offset'], region(s)['first_row']), (-3, -(H - 3), -1))
+        cmd('a=s:i=1:d=3')
+        ae((region(s)['position'], region(s)['offset']), (0, 0))
+        ae(s.callbacks.wtcbuf, b'')
+        # Querying the state of a region
+        cmd('a=s:i=1:P=25')
+        ae(reply('a=q:i=1'), f'{prefix}:i=1:P=25:r={H - 5}:b=2:f=0\x1b\\')
+        parse_bytes(s, b'\x1b[2J')
+        ae(reply('a=q:i=1'), f'{prefix}:i=1:P=25:r=0:b=0:f=0\x1b\\')
+        ae(reply('a=q:i=7'), f'{prefix}:i=7\x1b\\')  # no such region
+        # with the scrollback as the overflow buffer above the region
+        s = self.create_screen(cols=4, lines=5, scrollback=10)
+        fill(s)
+        cmd('a=d:i=1:h=3')
+        cmd('a=s:i=1:P=45')
+        ae(reply('a=q:i=1'), f'{prefix}:i=1:P=45:r={H - 5}:b=3:f=0\x1b\\')
+        # Feature queries
+        ae(reply('a=q:e=s:P=0'), f'{prefix}:e=s:P=0\x1b\\')
+        ae(reply('a=q:e=s:P=-5:d=2'), f'{prefix}:e=s:d=2:P=-5\x1b\\')
+        ae(reply('a=q:e=d:P=40'), f'{prefix}:e=d:P=40\x1b\\')
+        ae(reply('a=q:e=d:P=0'), f'{prefix}:e=d\x1b\\')
+        ae(reply('a=q:e=r:i=1'), f'{prefix}:e=r\x1b\\')  # i in feature queries is not a region query

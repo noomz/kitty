@@ -5,6 +5,7 @@
 import base64
 import errno
 import json
+import math
 import os
 import re
 import socket
@@ -69,6 +70,7 @@ from .fast_data_types import (
     GLFW_MOD_SUPER,
     GLFW_MOUSE_BUTTON_LEFT,
     GLFW_PRESS,
+    GLFW_RELEASE,
     IMPERATIVE_CLOSE_REQUESTED,
     LEFT_EDGE,
     NO_CLOSE_REQUESTED,
@@ -154,6 +156,7 @@ from .notifications import NotificationManager
 from .options.types import Options, nullable_colors
 from .options.utils import KeyboardMode, KeyDefinition, MapType, clamp_font_size
 from .os_window_size import initial_window_size_func
+from .popups import pad_popup, popup_for_choices, popup_for_line
 from .session import (
     Session,
     close_session_with_confirm,
@@ -167,7 +170,7 @@ from .session import (
 from .shaders.slang import load_shader_programs
 from .simple_cli_definitions import grab_keyboard_docs
 from .tabs import DropDirection, SpecialWindow, SpecialWindowInstance, Tab, TabDict, TabManager
-from .types import AsyncResponse, CloseEvent, LayerShellConfig, SingleInstanceData, WindowSystemMouseEvent, ac
+from .types import AsyncResponse, CloseEvent, FloatSpec, LayerShellConfig, SingleInstanceData, WindowSystemMouseEvent, ac
 from .typing_compat import PopenType, TypedDict
 from .utils import (
     cleanup_ssh_control_masters,
@@ -776,7 +779,12 @@ class Boss:
         return True
 
     def set_active_window(
-        self, window: Window | int, switch_os_window_if_needed: bool = False, for_keep_focus: bool = False, activation_token: str = ''
+        self,
+        window: Window | int,
+        switch_os_window_if_needed: bool = False,
+        for_keep_focus: bool = False,
+        activation_token: str = '',
+        force_os_window_switch: bool = False,
     ) -> int | None:
         if isinstance(window, int):
             window = self.window_id_map.get(window, 0)
@@ -789,13 +797,13 @@ class Boss:
                         if tab is not self.active_tab:
                             tm.set_active_tab(tab, for_keep_focus=window.tabref() if for_keep_focus else None)
                         tab.set_active_window(w, for_keep_focus=window if for_keep_focus else None)
-                        if switch_os_window_if_needed and current_focused_os_window_id() != os_window_id:
+                        if switch_os_window_if_needed and (force_os_window_switch or current_focused_os_window_id() != os_window_id):
                             if activation_token or not is_wayland():
-                                focus_os_window(os_window_id, True, activation_token)
+                                focus_os_window(os_window_id, True, activation_token, force_os_window_switch)
                             else:
 
                                 def doit(token: str = '') -> None:
-                                    focus_os_window(os_window_id, True, token)
+                                    focus_os_window(os_window_id, True, token, force_os_window_switch)
 
                                 if not run_with_activation_token(doit):
                                     doit()
@@ -1202,7 +1210,7 @@ class Boss:
         mark_os_window_for_close(os_window_id, request_type)
 
     def _cleanup_tab_after_window_removal(self, src_tab: Tab) -> None:
-        # The windows of the OS window docks do not keep a tab alive
+        # The windows of the OS window docks and floats do not keep a tab alive
         if not src_tab.windows.has_tab_windows:
             tm = src_tab.tab_manager_ref()
             if tm is not None:
@@ -1301,6 +1309,10 @@ class Boss:
         windows = sorted(windows, key=lambda w: 0 if w is active_window else 1)
         with cached_process_data():
             for window in windows:
+                if window.is_kitty_popup:
+                    # A popup asking a question is not a program whose work
+                    # would be lost, unlike programs in modal windows created by launch
+                    continue
                 if window.has_running_program:
                     num_running_programs += 1
                     running_program = running_program or (window.child.foreground_cmdline or [''])[0]
@@ -1415,6 +1427,7 @@ class Boss:
             custom_callback=callback_,
             action_on_removal=on_popup_overlay_removal,
             default_data={'response': 'y' if confirm_on_cancel else 'n'},
+            floating=popup_for_choices(msg, title=title),
         )
         assert isinstance(w, Window)
         return w
@@ -1439,6 +1452,8 @@ class Boss:
 
         if hidden_text:
             msg = msg.replace(hidden_text, hidden_text_placeholder)
+        # The ask kitten shows this text in place of the hidden text
+        popup = popup_for_choices(msg.replace(hidden_text_placeholder, f'Press {unhide_key} or click to show'), choices, title)
         cmd = ['--type=choices', '--message', msg]
         if default:
             cmd += ['-d', default]
@@ -1463,6 +1478,7 @@ class Boss:
             input_data=input_data,
             default_data={'response': ''},
             action_on_removal=on_popup_overlay_removal,
+            floating=popup,
         )
         if isinstance(ans, Window):
             return ans
@@ -1493,7 +1509,13 @@ class Boss:
         if window_title:
             cmd.append(f'--title={window_title}')
         w = self.run_kitten_with_metadata(
-            'ask', cmd, window=window, custom_callback=callback_, default_data={'response': ''}, action_on_removal=on_popup_overlay_removal
+            'ask',
+            cmd,
+            window=window,
+            custom_callback=callback_,
+            default_data={'response': ''},
+            action_on_removal=on_popup_overlay_removal,
+            floating=popup_for_line(msg, title=window_title),
         )
         return w if isinstance(w, Window) else None
 
@@ -1526,6 +1548,8 @@ class Boss:
             default_data={'response': ''},
             action_on_removal=on_popup_overlay_removal,
             cwd=cwd,
+            # leave room for the completions
+            floating=popup_for_line(msg, extra_rows=10),
         )
 
     def _windows_closed_with_tab(self, tab: Tab) -> tuple[Window, ...]:
@@ -1935,9 +1959,9 @@ class Boss:
     def all_loaded_session_names(self) -> Iterator[str]:
         seen = set()
         for w in self.all_windows:
-            if w.created_in_session_name and w.created_in_session_name not in seen:
-                seen.add(w.created_in_session_name)
-                yield w.created_in_session_name
+            if (name := w.effective_session_name) and name not in seen:
+                seen.add(name)
+                yield name
 
     def refresh_active_tab_bar(self) -> bool:
         tm = self.active_tab_manager
@@ -2191,6 +2215,14 @@ class Boss:
 
     def user_menu_action(self, defn: str) -> None:
         "Callback from user actions in the macOS global menu bar or other menus"
+        # Menu actions act on the OS window that has the focus
+        if (modal := self.modal_popup_in(self.os_window_map.get(current_focused_os_window_id()))) is not None:
+            from .popups import is_allowed_in_modal_popup
+
+            if not is_allowed_in_modal_popup(defn):
+                # Only the actions that act on the popup can be done while it gets all input
+                self.modal_input_blocked(modal.id)
+                return
         self.combine(defn)
 
     @ac(
@@ -2542,6 +2574,11 @@ class Boss:
         if not needs_confirmation:
             self.mark_os_window_for_close(os_window_id)
             return
+        if (modal := self.modal_popup_in(tm)) is not None:
+            # A confirmation cannot be shown over a modal popup, it has to be answered first
+            self.mark_os_window_for_close(os_window_id, NO_CLOSE_REQUESTED)
+            self.modal_input_blocked(modal.id)
+            return
         current_confirmation_window: Window | None = None
         if tm.confirm_close_window_id:
             for tab in tm:
@@ -2558,6 +2595,17 @@ class Boss:
         msg = _('Are you sure you want to close this OS Window?') + ' ' + msg
         w = self.confirm(msg, self.handle_close_os_window_confirmation, os_window_id, window=tm.active_window, title=_('Close OS window'))
         tm.confirm_close_window_id = w.id
+
+    def modal_popup_in(self, tm: TabManager | None) -> Window | None:
+        "The modal popup in the active tab of the OS window of tm, which gets all input to it, if any, see Window.is_modal_popup"
+        if tm is not None and (tab := tm.active_tab) is not None:
+            return tab.windows.modal_window
+        return None
+
+    def modal_input_blocked(self, window_id: int) -> None:
+        "Called when input to an OS window is blocked by the modal popup in it, see Window.is_modal_popup"
+        if (w := self.window_id_map.get(window_id)) is not None:
+            w.flash_border()
 
     def handle_close_os_window_confirmation(self, confirmed: bool, os_window_id: int) -> None:
         tm = self.os_window_map.get(os_window_id)
@@ -2661,6 +2709,13 @@ class Boss:
                         ctm.set_active_tab(tab)
                         tab.set_active_window(w)
                         return
+            return
+        if cause == QUIT_CAUSE_ACTION and (modal := self.modal_popup_in(self.active_tab_manager)) is not None:
+            # A confirmation cannot be shown over a modal popup, it has to be
+            # answered first. Quits requested by the OS, as for logging out,
+            # or by a signal are not refused, their confirmation is shown over the popup.
+            set_application_quit_request(NO_CLOSE_REQUESTED)
+            self.modal_input_blocked(modal.id)
             return
         if not self._call_on_quit_watchers({'confirmed': False}):
             set_application_quit_request(NO_CLOSE_REQUESTED)
@@ -2790,6 +2845,7 @@ class Boss:
         action_on_removal: Callable[[int, 'Boss'], None] | None = None,
         default_data: dict[str, Any] | None = None,
         cwd: str = '',
+        floating: FloatSpec | None = None,  # show the kitten in a popup floating over window rather than an overlay
     ) -> Any:
         from kittens.runner import CLIOnlyKitten, KittenMetadata, create_kitten_handler, resolved_kitten
 
@@ -2881,6 +2937,7 @@ class Boss:
                     initial_data = p.encode() + b'\n'
                 remote = self.add_fd_based_remote_control(remote_control_passwords, initial_data)
                 remote_control_fd = remote.fileno()
+            dock_owner, os_window_dock = tab.windows.popup_target_for(w) if floating is not None else (None, False)
             try:
                 overlay_window = tab.new_special_window(
                     SpecialWindow(
@@ -2888,15 +2945,26 @@ class Boss:
                         stdin=data,
                         env=env,
                         cwd=cwd or CwdRequest(w).cwd_of_child or w.cwd_of_child,
-                        overlay_for=w.id,
-                        overlay_behind=end_kitten.has_ready_notification,
+                        overlay_for=None if floating is not None else w.id,
+                        overlay_behind=end_kitten.has_ready_notification and floating is None,
                     ),
                     copy_colors_from=w,
                     remote_control_fd=remote_control_fd,
+                    # Popups are modal, see Window.is_modal_popup
+                    floating=None if floating is None else floating._replace(modal=True),
+                    dock_owner=dock_owner,
+                    os_window_dock=os_window_dock,
                 )
             finally:
                 if end_kitten.allow_remote_control:
                     remote.close()
+            if floating is not None:
+                overlay_window.is_kitty_popup = True
+                pad_popup(overlay_window)
+                tab.relayout()
+                if self.current_visual_select is not None and self.current_visual_select.tab_id == tab.id:
+                    # Selecting a window in the tab is not possible while the modal popup keeps the focus
+                    self.cancel_current_visual_select()
             wid = w.id
             overlay_window.actions_on_close.append(partial(self.on_kitten_finish, wid, custom_callback or end_kitten.handle_result, default_data=default_data))
             overlay_window.open_url_handler = end_kitten.open_url_handler
@@ -3145,10 +3213,15 @@ class Boss:
     ) -> bool:
         if (w := self.window_id_map.get(window_id)) and (tab := w.tabref()):
             data = tab.drag_resize_target_windows(w, x, y, edges)
-            if not edges & (LEFT_EDGE | RIGHT_EDGE):
-                data = data._replace(horizontal_id=None)
-            if not edges & (TOP_EDGE | BOTTOM_EDGE):
-                data = data._replace(vertical_id=None)
+            if data.is_float:
+                pass  # The float handles all edges, edges is zero when moving it by its title bar
+            else:
+                if not edges & (LEFT_EDGE | RIGHT_EDGE):
+                    data = data._replace(horizontal_id=None)
+                if not edges & (TOP_EDGE | BOTTOM_EDGE):
+                    data = data._replace(vertical_id=None)
+                if data.horizontal_id is None and data.vertical_id is None:
+                    return False
             self.drag_resize_of_window = WindowResizeDrag(
                 is_active=True,
                 tab_id=tab.id,
@@ -3160,6 +3233,9 @@ class Boss:
             )
             for cw in tab:
                 cw.pause_resize_notifications_to_child()
+            if data.is_float and not edges and (tm := tab.tab_manager_ref()) is not None:
+                # Moving a floating window by its title bar, record the press to detect double clicks, see drag_resize_end()
+                tm.recent_title_bar_mouse_events.add(GLFW_MOUSE_BUTTON_LEFT, 0, GLFW_PRESS, x, y, window_id)
             return True
         return False
 
@@ -3172,6 +3248,22 @@ class Boss:
         # applied amount keeps the divider locked to the pointer when it comes back
         # out of a minimum, instead of leaving it lagging by however much was refused.
         if not (r := self.drag_resize_of_window) or not (tab := self.tab_for_id(r.tab_id)):
+            return
+        if r.data.is_float:
+            if (wid := r.data.horizontal_id) is not None:
+                if r.data.float_edges:
+                    tab.drag_float(wid, r.data.float_edges, r.data.float_start, int((x - r.initial_x) / r.cell_width), int((y - r.initial_y) / r.cell_height))
+                else:
+                    # Moving follows the pointer to the pixel, the position is kept as a fractional number of cells when the drag ends.
+                    # It starts only once the pointer has moved more than the drag threshold, so that clicks and double
+                    # clicks on the title bar do not move the window by however much the pointer jitters.
+                    dx, dy = x - r.initial_x, y - r.initial_y
+                    if not r.float_move_started:
+                        threshold = get_options().drag_threshold
+                        if math.hypot(dx, dy) <= (threshold if threshold > 0 else 5):
+                            return
+                        self.drag_resize_of_window = r._replace(float_move_started=True)
+                    tab.move_float_by_pixels(wid, r.data.float_start, round(dx), round(dy))
             return
         if (h := r.data.horizontal_id) is not None:
             mult = 1 if r.data.width_increases_rightwards else -1
@@ -3189,11 +3281,30 @@ class Boss:
                     self.drag_resize_of_window = r._replace(last_step_y=r.last_step_y + applied)
 
     def drag_resize_end(self) -> None:
-        if tab := self.tab_for_id(self.drag_resize_of_window.tab_id):
+        r = self.drag_resize_of_window
+        if tab := self.tab_for_id(r.tab_id):
             for cw in tab:
                 cw.pause_resize_notifications_to_child(pause=False)
-            tab.drag_resize_ended(self.drag_resize_of_window.data)
+            tab.drag_resize_ended(r.data)
+            if r.data.is_float and not r.data.float_edges and (wid := r.data.horizontal_id) is not None:
+                tab.end_float_move(wid)
+                self.float_title_bar_released(tab, wid, r.data.float_start)
         self.drag_resize_of_window = WindowResizeDrag()
+
+    def float_title_bar_released(self, tab: Tab, window_id: int, start: tuple[float, float, int, int]) -> None:
+        "Double clicking the title bar of a floating window, without moving it, changes its title, as for other windows"
+        if (tm := tab.tab_manager_ref()) is None:
+            return
+        events = tm.recent_title_bar_mouse_events
+        if (group := tab.windows.float_for_window_id(window_id)) is None or tab.float_box(group) != start:
+            events.clear()
+            return
+        last = events[-1] if events else None
+        events.add(GLFW_MOUSE_BUTTON_LEFT, 0, GLFW_RELEASE, last.x if last else 0, last.y if last else 0, window_id)
+        if events.click_count() == 2:
+            events.clear()
+            if (w := self.window_id_map.get(window_id)) is not None:
+                w.set_window_title()
 
     def open_kitty_website(self) -> None:
         self.open_url(website_url())
@@ -3995,7 +4106,7 @@ class Boss:
         with self.suppress_focus_change_events():
             # The windows of the OS window docks follow the active tab, which
             # can change below, so detach them first
-            detached = src_tab.detach_window(window) if src_tab.windows.is_in_os_window_dock(window) else None
+            detached = src_tab.detach_window(window) if src_tab.windows.is_in_os_window_scope(window) else None
             if target_os_window_id == 'new':
                 target_tab = new_tab(self._new_os_window_for_session(session_name), title=new_tab_title)
             else:
@@ -4067,11 +4178,11 @@ class Boss:
     def _set_session_of(self, session_name: str, windows: Iterable[Window] = (), tabs: Iterable[Tab] = ()) -> None:
         """
         Change the session the specified windows and tabs belong to, in place. A tab is moved
-        along with all its windows, including the docks of the tab. A window is moved along with
-        its overlays and the docks attached to it. Its tab, with the docks of the tab, is moved
+        along with all its windows, including the docks and floats of the tab. A window is moved along with
+        its overlays and the docks and floats attached to it. Its tab, with the docks and floats of the tab, is moved
         too if every other window in the tab is already in the target session, so that, for
         example, a window alone in its tab moves completely and a window moved to no session
-        does not keep belonging to the session of its tab. The docks of the OS Window merely
+        does not keep belonging to the session of its tab. The docks and floats of the OS Window merely
         follow its active tab and are never moved. An OS Window is moved when all its tabs are.
         """
         whole_tabs = dict.fromkeys(tabs)
@@ -4081,29 +4192,29 @@ class Boss:
                 continue
             if (group := tab.windows.group_for_window(w)) is not None:
                 matched.update(dict.fromkeys(group))
-                if group.dock is None:
-                    for dock in group.docks:
-                        matched.update(dict.fromkeys(dock))
+                if not group.is_attached:
+                    for attached in chain(group.docks, group.floats):
+                        matched.update(dict.fromkeys(attached))
             else:
                 matched[w] = None
 
         def windows_of_tab_docks(tab: Tab) -> Iterator[Window]:
             wl = tab.windows
-            for g in chain(wl.tab_docks, wl.orphaned_docks):
+            for g in chain(wl.tab_docks, wl.tab_floats, wl.orphaned_docks):
                 yield from g
 
         # Decided before any change, as windows of no session belong to the session of their tab
         tabs_of_matched = dict.fromkeys(tab for w in matched if (tab := w.tabref()) is not None)
         relabeled_tabs: list[Tab] = []
         for tab in tabs_of_matched:
-            excluded = set(chain(windows_of_tab_docks(tab), tab.windows.iter_os_window_dock_windows()))
+            excluded = set(chain(windows_of_tab_docks(tab), tab.windows.iter_os_window_scoped_windows()))
             if all(w.effective_session_name == session_name for w in tab if w not in matched and w not in excluded):
                 relabeled_tabs.append(tab)
         for w in matched:
             w.created_in_session_name = session_name
         for tab in whole_tabs:
             for w in tab:
-                if not tab.windows.is_in_os_window_dock(w):
+                if not tab.windows.is_in_os_window_scope(w):
                     w.created_in_session_name = session_name
         for tab in relabeled_tabs:
             for w in windows_of_tab_docks(tab):
@@ -4515,6 +4626,59 @@ class Boss:
         for w in windows:
             w.clear_needs_attention()
         self.cancel_bell_attention_if_idle({w.os_window_id for w in windows})
+
+    @ac(
+        'win',
+        """
+        Hide or show floating windows
+
+        Hidden floating windows are not shown, but the programs running in them keep
+        running. With no argument, the focused floating window is hidden, or, if no floating
+        window has the focus, the topmost hidden floating window in the current tab is shown.
+        Otherwise, the argument is a match expression selecting floating windows, see
+        :ref:`search_syntax`. If one of them has the focus, they are all hidden. If some of
+        them are shown, but none has the focus, the last shown one is focused. Otherwise,
+        they are all shown and the last one is focused. See :ref:`floats`. For example::
+
+            # A scratch pad, created hidden, that is shown and hidden with F12
+            map f12 toggle_floating_window var:scratch
+            launch --type=float-os-window --float-spec "size=80%x80% hidden=yes" --var scratch
+        """,
+    )
+    def toggle_floating_window(self, match_expression: str = '') -> None:
+        def is_float(w: Window) -> bool:
+            return (tab := w.tabref()) is not None and tab.windows.float_for_window_id(w.id) is not None
+
+        def is_hidden(w: Window) -> bool:
+            return (tab := w.tabref()) is not None and (g := tab.windows.float_for_window_id(w.id)) is not None and bool(g.floating and g.floating.hidden)
+
+        if match_expression:
+            try:
+                windows = [w for w in self.match_windows(match_expression, self.window_for_dispatch or self.active_window) if is_float(w)]
+            except Exception as e:
+                self.show_error(_('Invalid match expression'), f'{match_expression}\n{e}')
+                return
+        else:
+            if (tab := self.active_tab) is None:
+                return
+            if (af := tab.windows.active_float) is not None:
+                windows = [w for w in af if w.id == af.active_window_id]
+            else:
+                hidden = [g for g in tab.windows.iter_float_groups() if g.floating is not None and g.floating.hidden]
+                windows = [w for w in hidden[-1] if w.id == hidden[-1].active_window_id] if hidden else []
+        if not windows:
+            return
+        shown = [w for w in windows if not is_hidden(w)]
+        if match_expression and shown and self.active_window not in shown:
+            # Shown, but not focused, for example, an OS window float after switching tabs, so focus it first
+            self.set_active_window(shown[-1], switch_os_window_if_needed=True)
+            return
+        hide = bool(shown)
+        for w in windows:
+            if (tab := w.tabref()) is not None:
+                tab.set_float_hidden(w, hide)
+        if not hide:
+            self.set_active_window(windows[-1], switch_os_window_if_needed=True)
 
     def cancel_bell_attention_if_idle(self, os_window_ids: Iterable[int]) -> None:
         """Cancel the system attention request of the specified OS windows, if none of their windows need attention"""

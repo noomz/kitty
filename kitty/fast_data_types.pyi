@@ -285,6 +285,7 @@ CELL_BG_PROGRAM: int
 BLIT_PROGRAM: int
 SCREENSHOT_PROGRAM: int
 ROUNDED_RECT_PROGRAM: int
+FRAME_PROGRAM: int
 DECORATION: int
 BLINK: int
 DIM: int
@@ -581,6 +582,18 @@ def set_os_window_chrome(os_window_id: int) -> bool:
     pass
 
 def set_borders_rects(os_window_id: int, tab_id: int, rects: list[Border]) -> None: ...
+def set_floating_windows(os_window_id: int, tab_id: int, floats: Sequence[tuple[int, float]], modal_window_id: int = 0) -> None: ...
+def test_sort_windows_by_stacking_order(windows: Sequence[tuple[int, int]], active_window: int) -> tuple[tuple[int, ...], int]: ...
+def test_window_under_mouse(
+    screen: Screen,
+    windows: Sequence[tuple[int, int, int, int, int, int, int, int, int, int]],
+    rects: Sequence[tuple[int, int, int, int, int, bool, int, bool]],
+    viewport_width: int,
+    viewport_height: int,
+    x: float,
+    y: float,
+    modal_window_id: int = 0,
+) -> tuple[int, int, bool]: ...
 def os_window_has_background_image(os_window_id: int) -> bool:
     pass
 
@@ -902,7 +915,7 @@ def application_logout_requested_at() -> float:
 def global_font_size(val: float = -1.0) -> float:
     pass
 
-def focus_os_window(os_window_id: int, also_raise: bool = True, activation_token: Optional[str] = None) -> bool:
+def focus_os_window(os_window_id: int, also_raise: bool = True, activation_token: Optional[str] = None, force: bool = False) -> bool:
     pass
 
 def toggle_secure_input() -> None:
@@ -927,6 +940,13 @@ def last_focused_os_window_id() -> int:
     pass
 
 def current_focused_os_window_id() -> int:
+    pass
+
+def is_os_window_focused(os_window_id: int) -> bool:
+    pass
+
+def seconds_since_last_user_input(window_id: int) -> float:
+    # Negative if the user has never pressed a key or mouse button in the window
     pass
 
 def cocoa_keychain_store_secret(service: str, account: str, label: str, secret: Secret) -> None:
@@ -967,6 +987,19 @@ def read_command_response(fd: int, timeout: float, list: List[bytes]) -> None:
     pass
 
 def split_into_graphemes(string: str) -> List[str]:
+    pass
+
+class CharProps(TypedDict):
+    width: int
+    spacing_width: int
+    is_extended_pictographic: bool
+    grapheme_break: int
+    indic_conjunct_break: int
+    category: str
+    is_emoji: bool
+    is_emoji_presentation_base: bool
+
+def char_props_for(ch: str) -> CharProps:
     pass
 
 def wcswidth(string: str) -> int:
@@ -1228,6 +1261,7 @@ class Screen:
     def test_bidi_logical_click(self, x: int, y: int, in_left_half: bool) -> tuple[int, bool]: ...
     def test_hyperlink_under_mouse(self) -> tuple[int, int]: ...
     def test_cursor_x(self, shape: int = ...) -> tuple[int, int]: ...
+    def test_large_cursor_extent(self, x: int, y: int) -> tuple[int, int] | None: ...
     def test_draw_overlay_line(self, text: str, xstart: int, ynum: int, preedit_cursor: int = -1) -> int: ...
     def test_update_overlay_text(self, text: str, preedit_cursor: int = -1) -> int: ...
     def hyperlink_for_id(self, hyperlink_id: int) -> str: ...
@@ -1406,9 +1440,19 @@ class Screen:
     def bell(self) -> None: ...
     def pause_rendering(self, pause: bool = True, for_how_long_in_ms: int = 100) -> bool: ...
     def smooth_scroll_define(
-        self, id: int, left: int, top: int, right: int, bottom: int, capacity: int = 1, private_overflow: bool = False, horizontal: bool = False
+        self,
+        id: int,
+        left: int,
+        top: int,
+        right: int,
+        bottom: int,
+        capacity: int = 1,
+        private_overflow: bool = False,
+        horizontal: bool = False,
+        position: int = 0,
     ) -> bool: ...
     def smooth_scroll(self, id: int, delta_pixels: int) -> int | None: ...
+    def smooth_scroll_to(self, id: int, position: int) -> int | None: ...
     def smooth_scroll_remove(self, id: int) -> bool: ...
     def smooth_scroll_regions(self) -> Tuple[Dict[str, int | bool], ...]: ...
     def smooth_scroll_overflow(self, id: int, above: bool) -> Tuple[str, ...]: ...
@@ -1726,7 +1770,7 @@ def set_use_os_log(yes: bool) -> None: ...
 def get_docs_ref_map() -> bytes: ...
 def set_clipboard_data_types(ct: int, mime_types: Tuple[str, ...]) -> None: ...
 def get_clipboard_mime(ct: int, mime: Optional[str], callback: Callable[[bytes], None]) -> None: ...
-def run_with_activation_token(func: Callable[[str], None]) -> bool: ...
+def run_with_activation_token(func: Callable[[str], None], os_window_id: int = 0) -> bool: ...
 def toggle_os_window_visibility(os_window_id: int, visible: bool | Literal[-1] = -1, move_to_active_screen: bool = False) -> bool: ...
 def parse_cli_from_spec(
     args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any]
@@ -1767,6 +1811,7 @@ def clear_mime_cache_data() -> None: ...
 def play_desktop_sound_async(name: str, event_id: str = 'test sound', is_path: bool = False, theme_name: str = '') -> str: ...
 def cocoa_play_system_sound_by_id_async(sound_id: int) -> None: ...
 def glfw_get_system_color_theme(query_if_unintialized: bool = True) -> Literal['light', 'dark', 'no_preference']: ...
+def glfw_get_icon_theme_name() -> str: ...
 def set_redirect_keys_to_overlay(os_window_id: int, tab_id: int, window_id: int, overlay_window_id: int) -> None: ...
 def buffer_keys_in_window(os_window_id: int, tab_id: int, window_id: int, enabled: bool = True) -> bool: ...
 def sprite_idx_to_pos(idx: int, xnum: int, ynum: int) -> tuple[int, int, int]: ...

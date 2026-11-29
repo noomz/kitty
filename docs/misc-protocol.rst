@@ -29,6 +29,92 @@ there is only one number to reset these attributes, SGR 22, which resets both.
 There is no way to reset one and not the other. kitty uses 221 and 222 to reset
 bold and faint independently.
 
+.. _activation_tokens:
+
+Requesting XDG activation tokens
+----------------------------------
+
+.. versionadded:: 1.0.0
+
+On Wayland, a newly launched program gets keyboard focus only if it is started
+with an `XDG activation token
+<https://wayland.app/protocols/xdg-activation-v1>`__, typically via the
+:envvar:`XDG_ACTIVATION_TOKEN` environment variable. The compositor gives
+tokens only to windows the user has recently interacted with. A program running
+in a terminal, such as an application launcher or file manager, cannot obtain one
+itself, as the window is the terminal's. kitty allows such programs to ask it for a token,
+with the escape code::
+
+    <OSC> 5524 ; i=<id> <ST>
+
+Here, ``<id>`` is an :ref:`identifier <identifier>` chosen by the program, used to match the reply
+to the request. That is, it must consist solely of characters from the set ``[a-zA-Z0-9_-+.]``:
+the letters ``a-z``, ``A-Z``, the digits ``0-9``, the underscore, the hyphen, the plus sign and
+the period. It must be at least one and at most 64 characters long. Requests with any other
+identifier, including an empty one, are ignored, as the identifier is echoed in the reply.
+kitty replies with::
+
+    <OSC> 5524 ; i=<id> ; <token> <ST>
+
+where ``<token>`` is the token, :ref:`base64` encoded. Every valid request gets
+exactly one reply, either the token or an error. Note that getting a token
+requires a round trip to the compositor, so the reply can come after replies to later
+requests, such as the primary device attributes request. If a token cannot be provided,
+kitty replies with::
+
+    <OSC> 5524 ; i=<id> : e=<code> <ST>
+
+where ``<code>`` is one of:
+
+``EUNSUPPORTED``
+    Tokens are not supported, for example, when not running under Wayland
+
+``ENOTFOCUSED``
+    The window the program is running in is not the active window of the focused
+    OS window. A token allows another program to take keyboard focus, so it is
+    given only to the window the user is interacting with.
+
+``ENOINPUT``
+    The user has not pressed a key or mouse button in the window recently, within
+    the last ten seconds in kitty. Programs should request tokens in response to
+    user actions, such as the user choosing a program to launch.
+
+``EFAILED``
+    The compositor did not provide a token, for example, because it does not
+    support XDG activation, or a request from this window is already in progress.
+
+``ETIMEDOUT``
+    The compositor did not respond in time, within five seconds in kitty. A token
+    the compositor provides after this is discarded.
+
+Tokens are single use, programs should request a new one for every program they
+launch. As every request gets a reply, programs can wait for it, without needing
+their own timeout. Programs that do not want to wait that long, for example, because the user
+is waiting, can stop waiting earlier and should then use a different identifier for every
+request, so that the reply, when it arrives, is not mistaken for the reply to a later request.
+Requests with a missing
+or invalid identifier, malformed metadata or an unknown value for ``p`` are ignored.
+Unknown keys in the metadata are ignored. To find out if the terminal supports this, send::
+
+    <OSC> 5524 ; i=<id> : p=? <ST>
+
+kitty replies immediately with ``<OSC> 5524 ; i=<id> : p=? ; ok <ST>``. Programs can
+send the primary device attributes request (``<CSI> c``) right after, as all terminals reply to it,
+if its reply arrives without a reply to the query, the terminal does not support
+this protocol.
+
+Terminal emulators implementing this protocol should take care to give tokens only
+to programs the user is interacting with, as a program with a token can
+take keyboard focus away from whatever the user is doing. In particular, they should
+check that the window the program is running in has keyboard focus *and* that the
+user has pressed a key or mouse button in it recently, both when the request is
+received and when the token is obtained from the compositor, as the user may have
+switched away in the meantime. They should also limit the number of requests in
+progress per window. They must reply to every valid request exactly once, using
+``ETIMEDOUT`` if the compositor does not respond within a few seconds, so that
+a request the compositor never responds to does not block later requests
+and programs are not left waiting forever.
+
 .. _mouse_leave_window:
 
 Reporting when the mouse leaves the window
@@ -432,7 +518,7 @@ escape code introducer ``CSI >`` and the final ``M`` omitted::
     4:111;10;5;95;83;0;1;9:520000;0;120;1:5000;1;0;0  one click of a wheel, downwards
     4:112;10;5;95;83;0;1;9:830000;0;30:1;1:5000;1;0;0 a quarter click of a high resolution wheel, upwards
     4:113;10;5;95;83;0;1;12:0;0;0;2:1000;2;1;0        two fingers start a scroll on a touchpad
-    4:114;10;5;95;83;0;1;12:8000;0;42:1;2:1000;2;2;0  the fingers move upwards by 42 pixels, 8 ms later   
+    4:114;10;5;95;83;0;1;12:8000;0;42:1;2:1000;2;2;0  the fingers move upwards by 42 pixels, 8 ms later
     4:115;10;5;95;83;0;1;12:16000;0;0;2:1000;2;3;0    the fingers are lifted
     4:116;10;5;95;83;0;1;12:17000;0;35:1;2:1000;2;1;1 momentum scrolling begins
     6:117;10;5;95;83;0;1;15:0                         the mouse leaves the window
@@ -441,6 +527,8 @@ escape code introducer ``CSI >`` and the final ``M`` omitted::
 
 Bidirectional text
 -------------------------------------------------------------------------------------
+
+.. versionadded:: 1.0.0
 
 By default kitty leaves the layout of bidirectional text to the program, as
 described in the :opt:`force_ltr` option. A program can instead ask kitty to
@@ -600,8 +688,12 @@ The status is shown in the tab bar via the :code:`tab.program_status` field of
 :code:`on_program_status_change`.
 
 
+.. _glyph_protocol:
+
 Glyphs registered by programs
 ---------------------------------
+
+.. versionadded:: 1.0.0
 
 kitty implements the `Glyph Protocol
 <https://github.com/raphamorim/rio/blob/main/specs/glyph-protocol.md>`__,

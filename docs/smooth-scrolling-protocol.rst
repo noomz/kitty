@@ -49,8 +49,10 @@ scroll the box of text with a touchpad or a high resolution mouse wheel::
 
     kitten mouse-demo
 
-Its source code, in :file:`tools/cmd/mouse_demo/text_area.go`, is a complete
-example of using this protocol.
+Its source code, in :file:`tools/cmd/mouse_demo/text_area.go`, together with
+:file:`tools/tui/scrolling/scroller.go`, which implements scrolling lines of
+content in a region and is also used by the diff and choose-app kittens, is a
+complete example of using this protocol.
 
 The escape code
 -----------------
@@ -59,8 +61,8 @@ All commands are of the form::
 
     <OSC>2254;key=value:key=value:...<ST>
 
-Keys are single characters and values are either single characters or
-integers, as described below. The keys can be in any order. Keys that are not
+Keys are single characters, which are case sensitive, and values are either
+single characters or integers, as described below. The keys can be in any order. Keys that are not
 specified have their default values. Commands that are malformed, for example,
 with an unknown key or an invalid value, are ignored in their entirety. There
 is no payload.
@@ -89,7 +91,7 @@ Programs that need to know whether a feature is supported should use a
      - none
      - The id of the region, chosen by the program. Required for defining and
        scrolling regions. When removing regions without an id, all regions are
-       removed.
+       removed. For queries, see :ref:`region queries <smooth_scroll_region_query>`.
    * - ``x``, ``y``
      - Integer, positive
      - ``1``
@@ -121,6 +123,14 @@ Programs that need to know whether a feature is supported should use a
      - ``0``
      - The amount to scroll by, in pixels. Positive values scroll towards the
        end of the content: the content moves up (or left).
+   * - ``P``
+     - Integer, from ``-2147483647`` to ``2147483647``
+     - ``0`` when defining, none when scrolling
+     - The :ref:`position <smooth_scroll_absolute>` of the region, in pixels.
+       When defining a region, its initial position, which must be a
+       multiple of the height (width) of a cell. When scrolling, the position
+       to scroll to, ``d`` is ignored if ``P`` is specified. Also used in
+       replies to :ref:`region queries <smooth_scroll_region_query>`.
    * - ``e``
      - Any letter
      - none
@@ -131,6 +141,13 @@ Programs that need to know whether a feature is supported should use a
      - none
      - Only in replies to :ref:`queries <smooth_scroll_queries>`, the maximum
        number of regions that can be defined at a time.
+   * - ``r``, ``b``, ``f``
+     - Integer
+     - none
+     - Only in replies to :ref:`region queries <smooth_scroll_region_query>`,
+       the offset of the region and the number of rows (columns) kept before
+       and after it. Note that the key ``r`` is unrelated to the action
+       ``a=r``.
 
 All amounts in pixels are in the same pixel coordinate system as used for the
 ``CSI 14 t`` query, SGR pixel mouse reporting and :ref:`detailed scroll events
@@ -154,7 +171,9 @@ Defining a region with the id of an existing region replaces it, exactly as if
 the existing region was :ref:`removed <smooth_scroll_remove>` first: its
 offset is reset to zero and the rows kept on its sides are discarded. The new
 rectangle may overlap the rectangle of the region it replaces. If the new
-definition is invalid, the existing region is left unchanged.
+definition is invalid, the existing region is left unchanged. The
+:ref:`position <smooth_scroll_absolute>` of the new region is the one it is
+defined with.
 
 Defining a region does not change the contents of the screen and while it is
 not scrolled, it is drawn exactly as before, except for images extending out
@@ -164,6 +183,8 @@ screen coordinates and does not move with the contents of the screen, so a
 program normally defines its regions once, after drawing its user interface,
 and redefines them when the layout of its user interface changes, for example,
 when the terminal is resized.
+
+.. _smooth_scroll_scrolling:
 
 Scrolling regions
 --------------------
@@ -258,6 +279,107 @@ positive deltas scroll towards the end of the content in both protocols. A
 program can scroll a region by any amount, but should stop scrolling at the
 beginning and end of its content.
 
+.. _smooth_scroll_absolute:
+
+Scrolling to absolute positions
+-----------------------------------
+
+The terminal keeps track of the *position* of every region, in pixels: the
+position it was defined with, the ``P`` key, ``0`` by default, plus the sum of
+the amounts it was scrolled by. Positions increase towards the end of the
+content, as the content moves up (left). A region can be scrolled to an
+absolute position, instead of by an amount, with the ``P`` key::
+
+    <OSC>2254;a=s:i=1:P=1207<ST>
+
+Scrolling to a position ``p`` from the position ``q`` is the same as scrolling
+by ``p - q``, with one difference: the terminal can reset the offset of a
+region by itself, when it discards the rows kept on its sides, see
+:ref:`smooth_scroll_overflow`. A program scrolling by amounts that does not
+notice this computes the wrong rows moving into the region and corrupts the
+screen, until it draws all of the region again. Scrolling to an absolute
+position instead computes the rows and the offset from the position alone, as
+if the offset had not been reset. Every absolute scroll therefore restores
+the offset the program expects, along with the rows it draws. Programs that
+scroll to absolute positions should do so for all their scrolls, including
+the ones for redrawing the partially visible row, see below.
+
+In detail, let ``h`` be the height (width) of a cell and row (column) ``n`` of
+the content be the one starting at position ``n * h``. Along with the
+position ``p``, the terminal keeps track of the row ``s`` of the content in
+the first row of the rectangle, so that, normally, the offset of the region is
+``s * h - p``:
+
+* Defining a region with position ``P`` sets ``p = P`` and ``s = P / h``.
+  ``P`` must be a multiple of ``h``, otherwise the definition is invalid, as
+  the offset of a new region is zero.
+
+* Scrolling by ``d`` adds ``d`` to ``p`` and the number of rows the cells moved
+  by, ``n`` in the calculation in :ref:`smooth_scroll_scrolling`, to ``s``.
+
+* Scrolling to the position ``P`` sets ``s`` to ``ceil(P / h)`` when scrolling
+  forward (``P > p``) and to ``floor(P / h)`` when scrolling backward (``P <
+  p``). When ``P == p``, it sets ``s`` to ``ceil(P / h)`` if ``s`` is at least
+  that and to ``floor(P / h)`` otherwise, which normally leaves it unchanged.
+  The cells move by the
+  difference between the new and the old value of ``s``, the offset becomes
+  ``s * h - P`` and ``p`` becomes ``P``. When the offset is ``s * h - p``
+  before scrolling, the cells move and the offset changes exactly as when
+  scrolling by ``P - p``. When ``P == p``, scrolling only changes the offset,
+  if the terminal reset it.
+
+* When the terminal resets the offset of a region to zero, ``p`` and ``s`` are
+  unchanged. When the screen moves the top row of a region using the
+  scrollback into it, see :ref:`smooth_scroll_scrollback`, the region is
+  treated as having been scrolled by a row: ``h`` is added to ``p`` and ``1``
+  to ``s``. Its offset is unchanged, except when it is negative, in which case
+  it is reset to zero. When the lines of the screen move under a region in
+  other ways, for example, with SU, SD, IL or DL, ``p`` and ``s`` are unchanged,
+  even though the rows of the region moved, so the program has to draw the
+  region again.
+
+* Positions are limited to the range of values of ``P``. Scrolling beyond it
+  leaves the position at its end, ``2147483647`` or ``-2147483647``.
+
+Rows that the terminal discarded when it reset the offset are blank when they
+move back into the region. In particular, the partially visible row at the
+edge of the region can be blank after an absolute scroll restores the offset.
+To draw it again, with ``p`` the position and ``r`` the offset, scroll to
+``p - (h - r)`` when ``r`` is positive and to ``p + h + r`` when it is
+negative, which moves it into the rectangle, draw it and scroll back to ``p``,
+in a single synchronized output block, as described in
+:ref:`smooth_scroll_scrolling`.
+
+.. _smooth_scroll_region_query:
+
+Querying the state of a region
+-----------------------------------
+
+A query, ``a=q``, with the ``i`` key and without the ``e`` key, asks for the
+state of the region with that id::
+
+    <OSC>2254;a=q:i=1<ST>
+
+The terminal replies with::
+
+    <OSC>2254;a=q:i=1:P=1207:r=13:b=2:f=0<ST>
+
+where ``P`` is the position of the region, ``r`` its offset, as described in
+:ref:`smooth_scroll_scrolling`, and ``b`` and ``f`` are the number of rows
+(columns) the terminal keeps before (above or left of) and after (below or
+right of) the region. For regions that use the :ref:`scrollback
+<smooth_scroll_scrollback>`, ``b`` is the number of rows that can be taken back
+from it, which decreases when rows are removed from the scrollback, for
+example, when it is cleared. If there is no region with that id, the reply
+has only the ``a`` and ``i`` keys. A query with ``i=0`` is a plain query, as
+ids are positive. A terminal that does not support region queries replies to them
+as to a plain query, without the ``i`` key.
+
+Programs can use this to detect that the terminal reset or removed a region,
+for example, after the screen was erased, and to draw it again or define it
+again. As the terminal processes commands in order, a reply reflects all the
+commands sent before the query.
+
 .. _smooth_scroll_overflow:
 
 Rows moving out of regions
@@ -340,11 +462,29 @@ Characters occupying multiple cells
    Wide characters and characters drawn using the :doc:`text sizing protocol
    <text-sizing-protocol>` that cross the edges of the rectangle into cells
    outside it are removed when the region is scrolled, as moving the cells of
-   the rectangle would tear them apart. Characters that are split by
-   scrolling, with some of their cells inside the rectangle and the others in
-   the rows kept by the terminal, are kept and drawn partially. Note that this
-   is different from images, which are never removed because they cross the
-   edges of the rectangle.
+   the rectangle would tear them apart. Note that this is different from
+   images, which are never removed because they cross the edges of the
+   rectangle. Otherwise, the terminal never removes characters because only
+   some of their cells are present: characters that are split by scrolling,
+   with some of their cells inside the rectangle and the others in the rows
+   kept by the terminal, or with the others discarded, are kept and drawn
+   partially.
+
+   A row (column) moving into the region often contains only some of the
+   cells of such a character, for example, the bottom row of a double sized
+   heading, when scrolling towards the beginning of the content, or the left
+   cell of a wide character, when scrolling a horizontally scrolling region
+   towards the end of the content. Draw only those cells, using the keys for
+   :ref:`drawing part of a character <text_sizing_parts>` of the text sizing
+   protocol, which also works for wide characters. Cells drawn next to the
+   cells of the same character kept by the terminal form a single character
+   with them. Never draw a complete character that extends out of the
+   rectangle, it would overwrite the cells outside it. Drawing the cells of a
+   character again, in the same positions, does not affect its other cells,
+   so rows containing parts of characters can be drawn again individually,
+   for example, the partially visible row at the edge of the region, as long
+   as the cells of the parts are not erased first, which would erase the
+   whole character.
 
 Selections
    Selections inside the rectangle of a region move with its cells.
@@ -447,6 +587,8 @@ number of regions that can be defined at a time. If the reply to the device
 attributes request is received without a reply to the query, the protocol is
 not supported. Queries have no other effect.
 
+Queries with the ``i`` key and without the ``e`` key are :ref:`region queries
+<smooth_scroll_region_query>`.
 To find out whether a particular feature is supported, send a *feature query*:
 a query with the ``e`` key set to the action you are interested in and the
 other keys set to the values you intend to use with that action. The terminal
@@ -467,9 +609,29 @@ query that has a non-default value and is supported with that value. Keys can
 appear in the reply in any order. A key that is missing from the reply is not
 supported, at least not with the specified value. If ``e`` is missing from
 the reply, the action is not supported. The ``i`` key and keys with default
-values are never included in the reply.
+values are never included in the reply. ``P`` has no default value when
+scrolling, so, for example, support for scrolling to absolute positions is
+detected with::
+
+    <OSC>2254;a=q:e=s:P=0<ST>
+
+to which a terminal that supports it replies::
+
+    <OSC>2254;a=q:e=s:P=0<ST>
 
 Future versions of this protocol may add new actions and new keys, for
 example, to have the terminal animate scrolling by itself. As commands with
 unknown keys are ignored entirely, programs must use a feature query to check
 for support before using them.
+
+Terminal multiplexers
+------------------------
+
+Terminal multiplexers can support this protocol by translating the rectangles
+of regions, and the positions in queries and replies, between the coordinates
+of their panes and those of the terminal they are running in, and by keeping
+track of the rows (columns) the terminal adds to and removes from each region
+when it is scrolled, so that their own copy of the screen contents stays in
+sync with what the terminal displays. Multiplexers that do not wish to
+implement this can simply not respond to the query for :ref:`detecting support
+<smooth_scroll_queries>`, so that programs fall back to scrolling normally.

@@ -150,6 +150,110 @@ class TestSessions(BaseTest):
                     assert_error('None of the matching windows')
         boss.edit_file.assert_not_called()
 
+    def test_session_matching_includes_inherited_windows(self) -> None:
+        # Windows created in no session belong to the session of their tab, except
+        # for OS window docks, both when matching session: queries and when
+        # saving with --match=session:.
+        from functools import partial
+
+        from kitty.boss import Boss
+        from kitty.launch import LaunchSpec
+        from kitty.tabs import Tab, TabManager
+        from kitty.window import SerializedChild, Window
+
+        class SessionWindow(SimpleNamespace):
+            __hash__ = object.__hash__
+            __eq__ = object.__eq__
+            effective_session_name = Window.effective_session_name
+            matches = Window.matches
+            matches_query = Window.matches_query
+
+        class Group(list[SessionWindow]):
+            docks = floats = ()
+
+            def __init__(self, window: SessionWindow) -> None:
+                super().__init__([window])
+                self.id = window.id
+
+        class SessionBoss(SimpleNamespace):
+            active_session = Boss.active_session
+            match_windows = Boss.match_windows
+            serialize_state_as_session = Boss.serialize_state_as_session
+
+        opts = self.set_options()
+        with TemporaryDirectory() as tmp:
+            tab = SimpleNamespace(
+                name='work',
+                created_in_session_name='work',
+                enabled_layouts=['tall'],
+                _current_layout_name='tall',
+                serialize_layout_state_for_session=dict,
+            )
+            windows = [
+                SessionWindow(
+                    id=wid,
+                    created_in_session_name=session_name,
+                    tabref=lambda: tab,
+                    serialized_child=lambda ser_opts: SerializedChild(),
+                    cwd_for_serialization=lambda serialized: tmp,
+                    last_focused_at=wid,
+                    as_launch_command=Mock(return_value=['launch', '/bin/true', label]),
+                )
+                for wid, (label, session_name) in enumerate((('explicit', 'work'), ('inherited', ''), ('other', 'elsewhere'), ('os window dock', '')), 1)
+            ]
+            os_window_dock = windows[3]
+            groups = [Group(w) for w in windows[:3]]
+            tab.windows = SimpleNamespace(
+                active_group=groups[1],
+                groups=groups,
+                tab_docks=(),
+                tab_floats=(),
+                dock_owner=lambda g: None,
+                is_in_os_window_scope=lambda w: w is os_window_dock,
+            )
+            tab.active_window = windows[1]
+            tab.serialize_state_as_session = partial(Tab.serialize_state_as_session, cast(Tab, tab))
+            tm = SimpleNamespace(tabs=[tab], active_tab=tab, wm_class='', wm_name='', os_window_docks=(), os_window_floats=())
+            tm.serialize_state_as_session = partial(TabManager.serialize_state_as_session, cast(TabManager, tm))
+            boss = SessionBoss(
+                active_tab=tab,
+                os_window_map={1: tm},
+                all_windows=windows,
+                window_id_map={w.id: w for w in windows},
+                show_error=Mock(),
+            )
+            self.ae(boss.active_session, 'work')
+            self.ae([w.effective_session_name for w in windows], ['work', 'work', 'elsewhere', ''])
+
+            def matched_ids(query: str) -> list[int]:
+                return sorted(w.id for w in boss.match_windows(query))
+
+            with patch('kitty.boss.most_recent_session', return_value='elsewhere'):
+                for query, expected in (
+                    ('session:.', [1, 2]),
+                    ('session:~', [1, 2, 3]),
+                    ('session:^work$', [1, 2]),
+                    ('session:^$', [4]),
+                    ('not session:.', [3, 4]),
+                    ('session:. and id:2', [2]),
+                ):
+                    with self.subTest(query=query):
+                        self.ae(matched_ids(query), expected)
+
+            path = Path(tmp, 'work.kitty-session')
+            with patch.dict('kitty.session.seen_session_paths', work=str(path)):
+                for match, expected_labels in (
+                    ('all', ['explicit', 'inherited', 'other']),
+                    ('session:.', ['explicit', 'inherited']),
+                    ('session:. and id:2', ['inherited']),
+                ):
+                    with self.subTest(match=match):
+                        boss.show_error.reset_mock()
+                        save_as_session(cast(Boss, boss), ('--save-only', f'--match={match}', '.'))
+                        boss.show_error.assert_not_called()
+                        (saved,) = parse_session(path.read_text(), opts, session_path=str(path))
+                        self.ae([cast(LaunchSpec, w.launch_spec).args[-1] for w in saved.tabs[0].windows], expected_labels)
+
     def test_save_as_session_preserves_literal_dollars(self) -> None:
         from functools import partial
 
@@ -171,7 +275,7 @@ class TestSessions(BaseTest):
         save_opts.save_only = True
 
         class Group(list[SimpleNamespace]):
-            docks = ()
+            docks = floats = ()
 
             def __init__(self, window: SimpleNamespace) -> None:
                 super().__init__([window])
@@ -182,7 +286,7 @@ class TestSessions(BaseTest):
                 id=wid,
                 os_window_id=0,
                 tab_id=0,
-                cwd_for_serialization=str(path),
+                cwd_for_serialization=lambda serialized: str(path),
                 last_focused_at=0,
                 creation_spec=creation_spec,
                 actions_on_close=(),
@@ -195,6 +299,7 @@ class TestSessions(BaseTest):
                 padding=EdgeWidths(),
                 margin=EdgeWidths(),
             )
+            w.serialized_child = partial(Window.serialized_child, cast(Window, w))
             w.as_launch_command = partial(Window.as_launch_command, cast(Window, w))
             return Group(w)
 
@@ -206,14 +311,14 @@ class TestSessions(BaseTest):
                 (original / name).mkdir(parents=True)
             groups = [make_group(i, original / name) for i, name in enumerate(names, 1)]
             tab = SimpleNamespace(
-                windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), dock_owner=lambda g: None),
+                windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None),
                 enabled_layouts=['tall'],
                 _current_layout_name='tall',
                 name=literal,
                 serialize_layout_state_for_session=dict,
             )
             tab.serialize_state_as_session = partial(Tab.serialize_state_as_session, cast(Tab, tab))
-            tm = SimpleNamespace(tabs=[tab], active_tab=tab, wm_class=literal, wm_name=literal, os_window_docks=())
+            tm = SimpleNamespace(tabs=[tab], active_tab=tab, wm_class=literal, wm_name=literal, os_window_docks=(), os_window_floats=())
             tm.serialize_state_as_session = partial(TabManager.serialize_state_as_session, cast(TabManager, tm))
             boss = SimpleNamespace(os_window_map={1: tm})
             boss.serialize_state_as_session = partial(Boss.serialize_state_as_session, cast(Boss, boss))
@@ -304,6 +409,82 @@ class TestSessions(BaseTest):
             os.mkdir(d)
             self.ae(child_kwargs(False, cmd=[d]), (d, False))
 
+    def test_save_as_session_cwd(self) -> None:
+        # The saved cwd must be that of the program the session restarts: the
+        # process the window was created with, unless the foreground process
+        # itself is restarted
+        from functools import partial
+
+        from kitty.session import default_save_as_session_opts
+        from kitty.window import SerializedChild, Window, WindowCreationSpec
+
+        self.set_options()
+        root_cwd, reported_cwd, fg_cwd = '/root/cwd', '/reported/cwd', '/fg/cwd'
+        root_pid, fg_pid = 1, 2
+        typed_cmd = '(cd /tmp && sleep 600)'
+
+        def make_window(
+            at_prompt: bool = False,
+            root_in_fg: bool = False,
+            last_cmd_cmdline: str = '',
+            cmd: list[str] | None = None,
+            remote: bool = False,
+            has_root_cwd: bool = True,
+        ) -> SimpleNamespace:
+            pid_for_cwd = root_pid if root_in_fg else fg_pid
+            child = SimpleNamespace(
+                root_pid=root_pid,
+                pid_for_cwd=pid_for_cwd,
+                cwd='/initial/cwd',
+                current_cwd=root_cwd if has_root_cwd else None,
+                cmdline_of_pid=lambda pid: ['/bin/sleep', '600'],
+                get_foreground_cwd=lambda oldest=False: root_cwd if root_in_fg else fg_cwd,
+            )
+            w = SimpleNamespace(
+                id=1,
+                child=child,
+                at_prompt=at_prompt,
+                last_cmd_cmdline=last_cmd_cmdline,
+                creation_spec=WindowCreationSpec(cmd=cmd),
+                # programs run by the shell can report a cwd different from the shell's
+                screen=SimpleNamespace(last_reported_cwd=b'file://' + reported_cwd.encode()),
+                child_is_remote=remote,
+                root_in_foreground_processes=root_in_fg,
+                ssh_kitten_cmdline=list,
+            )
+            for name in ('serialized_child', 'cwd_for_serialization', 'get_cwd_of_child', 'get_cwd_of_root_child'):
+                setattr(w, name, partial(getattr(Window, name), cast(Window, w)))
+            return w
+
+        for use_foreground_process in (False, True):
+            ser_opts = default_save_as_session_opts()
+            ser_opts.use_foreground_process = use_foreground_process
+            fg_cmd: list[str] | str = ['/bin/sleep', '600'] if use_foreground_process else ''
+            for window_kw, expected_cwd, expected_startup_cmd in (
+                # shell at its prompt
+                ({'at_prompt': True, 'root_in_fg': True}, reported_cwd, ''),
+                # nested shell at its prompt
+                ({'at_prompt': True}, reported_cwd, ''),
+                # shell without shell integration
+                ({'root_in_fg': True}, reported_cwd, ''),
+                # shell running a command, only re-run as typed with use_foreground_process
+                ({'last_cmd_cmdline': typed_cmd}, root_cwd, typed_cmd if use_foreground_process else ''),
+                # shell running a command it did not report, re-run as the foreground process
+                ({}, fg_cwd if use_foreground_process else root_cwd, fg_cmd),
+                ({'has_root_cwd': False}, fg_cwd, fg_cmd),
+                # remote shells report remote cwds
+                ({'at_prompt': True, 'remote': True}, root_cwd, ''),
+                # windows created with a command other than the default shell restart that command
+                ({'cmd': ['/bin/other-shell'], 'last_cmd_cmdline': typed_cmd}, root_cwd, ''),
+                ({'cmd': ['/bin/other-shell'], 'at_prompt': True}, reported_cwd, ''),
+            ):
+                with self.subTest(use_foreground_process=use_foreground_process, **window_kw):
+                    w = make_window(**window_kw)
+                    sc = w.serialized_child(ser_opts)
+                    self.assertIsInstance(sc, SerializedChild)
+                    self.ae(sc.cmd_at_shell_startup, expected_startup_cmd)
+                    self.ae(w.cwd_for_serialization(sc), expected_cwd)
+
     def test_save_as_session_line_injection(self) -> None:
         # Values such as the cwd reported via OSC 7 or user vars are under the
         # control of programs running in the window and must not be able to
@@ -313,6 +494,7 @@ class TestSessions(BaseTest):
         from kitty.session import default_save_as_session_opts, session_launch_line, session_line_break_pat
         from kitty.tabs import Tab
         from kitty.utils import path_from_osc7_url
+        from kitty.window import SerializedChild
 
         breaks = {chr(c) for c in range(0x110000) if len(f'a{chr(c)}b'.splitlines()) > 1}
         self.ae(breaks, {chr(c) for c in range(0x110000) if session_line_break_pat.search(chr(c))})
@@ -332,16 +514,17 @@ class TestSessions(BaseTest):
                 super().__init__(
                     SimpleNamespace(
                         id=gid * 10 + i,
-                        cwd_for_serialization=cwd,
+                        serialized_child=lambda ser_opts: SerializedChild(),
+                        cwd_for_serialization=lambda serialized, cwd=cwd: cwd,
                         as_launch_command=lambda ser_opts, cwd, **kw: ['launch'] + ([f'--cwd={cwd}'] if cwd else []) + [f'--var={evil_var}'],
                     )
                     for i, cwd in enumerate(cwds)
                 )
-                self.id, self.docks = gid, ()
+                self.id, self.docks, self.floats = gid, (), ()
 
         groups = [Group(1, evil_cwd, evil_cwd), Group(2, '/home')]
         tab = SimpleNamespace(
-            windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), dock_owner=lambda g: None),
+            windows=SimpleNamespace(active_group=groups[0], groups=groups, tab_docks=(), tab_floats=(), dock_owner=lambda g: None),
             enabled_layouts=['tall'],
             _current_layout_name='tall',
             name='name' + injected,

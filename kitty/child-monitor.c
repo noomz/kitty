@@ -1105,15 +1105,20 @@ prepare_to_render_os_window(
         Window *w = tab->windows + i;
 #define WD w->render_data
         if (w->visible && WD.screen) {
+            // Translucent floating windows must be blended with the windows below them
+            if (w->float_z && w->float_opacity < 1.f) os_window->needs_layers = true;
             screen_check_pause_rendering(WD.screen, now);
-            *num_visible_windows += 1;
             if (WD.screen->progress_state != PROGRESS_STATE_UNSET) progress_bar_visible = true;
             color_type window_bg =
                 colorprofile_to_color(
                     WD.screen->color_profile, WD.screen->color_profile->overridden.default_bg, WD.screen->color_profile->configured.default_bg)
                     .rgb;
-            if (*num_visible_windows == 1) first_window_bg = window_bg;
-            if (first_window_bg != window_bg) *all_windows_have_same_bg = false;
+            // Floating windows draw their own padding and must not change how the other windows are drawn
+            if (!w->float_z) {
+                *num_visible_windows += 1;
+                if (*num_visible_windows == 1) first_window_bg = window_bg;
+                if (first_window_bg != window_bg) *all_windows_have_same_bg = false;
+            }
             if (w->last_drag_scroll_at > 0) {
                 if (now - w->last_drag_scroll_at >= ms_to_monotonic_t(20ll)) {
                     if (drag_scroll(w, os_window)) {
@@ -1211,6 +1216,10 @@ prepare_to_render_os_window(
             }
         }
     }
+    // The active window background is used for the blank areas around the
+    // other windows, which a floating window, that draws its own, must not change
+    if (tab->active_window < tab->num_windows && tab->windows[tab->active_window].float_z)
+        *active_window_bg = *num_visible_windows ? first_window_bg : OPT(background);
     if (OPT(cursor_stop_blinking_after) > 0) {
         monotonic_t time_since_last_activity = now - os_window->cursor_blink_zero_time;
         bool blink_has_ceased = time_since_last_activity > OPT(cursor_stop_blinking_after);
@@ -1250,11 +1259,21 @@ prepare_to_render_os_window(
 
 static void
 thumbnail_callback(OSWindow *os_window) {
-#define tc global_state.thumbnail_callback
+    // Work on a copy of the request and clear it, as the Python callback can
+    // issue the next request
+    const __typeof__(global_state.thumbnail_callback) tc = global_state.thumbnail_callback;
+    global_state.thumbnail_callback.os_window = 0;
     Region region = {.right = os_window->viewport_width, .bottom = os_window->viewport_height};
     if (tc.window) {
         Window *w = window_for_window_id(tc.window);
-        if (!w) return;
+        if (!w) {
+            // The window went away, fail the request so that requests queued after it are issued
+            if (global_state.boss) {
+                RAII_PyObject(r, PyObject_CallMethod(global_state.boss, tc.callback, "KKyII", os_window->id, tc.window, "", 0u, 0u));
+                if (!r) PyErr_Print();
+            }
+            return;
+        }
         region.left = w->render_data.geometry.left;
         region.top = w->render_data.geometry.top;
         region.right = w->render_data.geometry.right;
@@ -1288,7 +1307,6 @@ thumbnail_callback(OSWindow *os_window) {
         if (!r) PyErr_Print();
         else Py_DECREF(r);
     }
-#undef tc
 }
 
 static void
@@ -1302,33 +1320,68 @@ render_prepared_os_window(
     Tab *tab = os_window->tabs + os_window->active_tab;
     setup_os_window_for_rendering(os_window, tab, NULL, true, now);
     BorderRects *br = &tab->border_rects;
-    draw_borders(br->vao_idx, br->num_border_rects, br->rect_buf, br->is_dirty, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
-    br->is_dirty = false;
+#define BORDER_ARGS active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window
+    draw_borders(br, 0, br->num_base_rects, BORDER_ARGS, NULL);
     if (TD.screen && os_window->num_tabs && !os_window->has_too_few_tabs) draw_cells(&TD, os_window, true, true, false, NULL, NULL, now);
     unsigned int num_of_visible_windows = 0;
     Window *active_window = NULL;
+    // Floating windows do not change whether a window is shown alone
     for (unsigned int i = 0; i < tab->num_windows; i++) {
-        if (tab->windows[i].visible) num_of_visible_windows++;
+        if (tab->windows[i].visible && !tab->windows[i].float_z) num_of_visible_windows++;
     }
+    // Floating windows come after all other windows, see set_floating_windows(),
+    // they are drawn after the rounded borders of the other windows, each along
+    // with its own borders and blank areas, so that they are on top.
+    // The cursor trail is drawn at the stacking level of the active window: after
+    // all other windows when the active window is not floating, as the trail can
+    // cross other windows, otherwise right after the active floating window. So
+    // floating windows above the active window hide its trail.
+    bool drew_base_rounded_borders = false, drew_cursor_trail = false;
+    const bool active_window_is_floating = tab->active_window < tab->num_windows && tab->windows[tab->active_window].float_z;
     for (unsigned int i = 0; i < tab->num_windows; i++) {
         Window *w = tab->windows + i;
+        unsigned float_rects_start = 0, num_float_rects = 0;
+        if (w->float_z) {
+            if (!drew_base_rounded_borders) {
+                drew_base_rounded_borders = true;
+                draw_rounded_borders(br, 0, br->num_base_rects, BORDER_ARGS, NULL);
+                if (!active_window_is_floating) {
+                    drew_cursor_trail = true;
+                    draw_cursor_trail_if_needed(tab, active_window);
+                }
+            }
+            // The rects of each floating window are contiguous, after the base rects
+            for (unsigned r = br->num_base_rects; r < br->num_border_rects; r++) {
+                if (br->rect_buf[r].owner == w->id) {
+                    float_rects_start = r;
+                    while (r < br->num_border_rects && br->rect_buf[r].owner == w->id) r++;
+                    num_float_rects = r - float_rects_start;
+                    break;
+                }
+            }
+        }
         if (w->visible && WD.screen) {
             bool is_active_window = i == tab->active_window;
             if (is_active_window) active_window = w;
-            draw_cells(&WD, os_window, is_active_window, false, num_of_visible_windows == 1, w, NULL, now);
+            // The frame draws the shadow, padding and border of the floating window, around its cells
+            if (num_float_rects) draw_rounded_borders(br, float_rects_start, num_float_rects, BORDER_ARGS, w);
+            draw_cells(&WD, os_window, is_active_window, false, num_of_visible_windows == 1 && !w->float_z, w, NULL, now);
             if (WD.screen->start_visual_bell_at | WD.screen->start_drag_overlay_at) set_maximum_wait(ANIMATION_SAMPLE_WAIT);
             if (progress_bar_is_animating(WD.screen, now)) set_maximum_wait(ANIMATION_SAMPLE_WAIT);
             WindowRenderData *trd = &w->window_title_render_data;
             if (trd->screen && trd->geometry.right > trd->geometry.left && trd->geometry.bottom > trd->geometry.top)
                 draw_cells(trd, os_window, i == tab->active_window, true, false, NULL, w, now);
+            if (is_active_window && w->float_z) {
+                drew_cursor_trail = true;
+                draw_cursor_trail_if_needed(tab, active_window);
+            }
         }
     }
-    draw_rounded_borders(br, active_window_bg, num_visible_windows, all_windows_have_same_bg, os_window);
+    if (!drew_base_rounded_borders) draw_rounded_borders(br, 0, br->num_base_rects, BORDER_ARGS, NULL);
+    if (!drew_cursor_trail) draw_cursor_trail_if_needed(tab, active_window);
+#undef BORDER_ARGS
     setup_os_window_for_rendering(os_window, tab, active_window, false, now);
-    if (global_state.thumbnail_callback.os_window == os_window->id) {
-        thumbnail_callback(os_window);
-        global_state.thumbnail_callback.os_window = 0;
-    }
+    if (global_state.thumbnail_callback.os_window == os_window->id) thumbnail_callback(os_window);
     swap_window_buffers(os_window);
     os_window->last_active_tab = os_window->active_tab;
     os_window->last_num_tabs = os_window->num_tabs;
@@ -1670,7 +1723,11 @@ close_os_window(ChildMonitor *self, OSWindow *os_window) {
         }
     }
     destroy_os_window(os_window);
-    call_boss(on_os_window_closed, "KiiiiOO", os_window->id, x, y, w, h, was_maximized ? Py_True : Py_False, is_layer_shell ? Py_True : Py_False);
+    const id_type os_window_id = os_window->id;
+    call_boss(on_os_window_closed, "KiiiiOO", os_window_id, x, y, w, h, was_maximized ? Py_True : Py_False, is_layer_shell ? Py_True : Py_False);
+    // Python code, such as watchers run when windows are closed, can create OS
+    // windows, re-allocating the array of OS windows
+    if (!(os_window = os_window_for_id(os_window_id))) return;
     for (size_t t = 0; t < os_window->num_tabs; t++) {
         Tab *tab = os_window->tabs + t;
         for (size_t w = 0; w < tab->num_windows; w++) mark_child_for_close(self, tab->windows[w].id);
@@ -1692,6 +1749,8 @@ process_pending_closes(ChildMonitor *self) {
             case CONFIRMABLE_CLOSE_REQUESTED:
                 os_window->close_request = CLOSE_BEING_CONFIRMED;
                 call_boss(confirm_os_window_close, "K", os_window->id);
+                // Python code can create OS windows, re-allocating the array of OS windows
+                os_window = global_state.os_windows + w - 1;
                 if (os_window->close_request == IMPERATIVE_CLOSE_REQUESTED) {
                     close_os_window(self, os_window);
                 } else has_open_windows = true;
@@ -1767,8 +1826,54 @@ set_cocoa_pending_action(CocoaPendingAction action, const char *data) {
     wakeup_main_loop();
 }
 
+bool
+is_cocoa_action_blocked_by_modal_popup(CocoaPendingAction action) {
+    // The menu actions that act on the focused OS window, or the windows in
+    // it, are not done while it has a modal popup, which gets all input.
+    // CLOSE_OS_WINDOW and QUIT are not blocked, Boss.confirm_os_window_close()
+    // and Boss.quit() decide if they can be done. USER_MENU_ACTION is not
+    // blocked, Boss.user_menu_action() allows the actions that act on the popup.
+    // The menu items for the blocked actions are disabled, see validateMenuItem
+    // in cocoa_window.m.
+    switch (action) {
+        case PREFERENCES_WINDOW:
+        case NEW_TAB_WITH_WD:
+        case CLOSE_TAB:
+        case NEW_TAB:
+        case NEXT_TAB:
+        case PREVIOUS_TAB:
+        case DETACH_TAB:
+        case NEW_WINDOW:
+        case CLOSE_WINDOW:
+        case RESET_TERMINAL:
+        case CLEAR_TERMINAL_AND_SCROLLBACK:
+        case CLEAR_SCROLLBACK:
+        case CLEAR_SCREEN:
+        case CLEAR_LAST_COMMAND:
+        case SEARCH_SCROLLBACK: return true;
+        default: return false;
+    }
+}
+
+static void
+block_cocoa_actions_for_modal_popup(void) {
+    // Catches the blocked actions triggered while their menu items were not
+    // yet disabled, such as when the popup appeared with the menu open
+    const id_type modal_id = focused_os_window_modal_id();
+    if (!modal_id) return;
+    bool was_blocked = false;
+    for (int i = 0; i < NUM_COCOA_PENDING_ACTIONS; i++) {
+        if (cocoa_pending_actions[i] && is_cocoa_action_blocked_by_modal_popup((CocoaPendingAction)i)) {
+            cocoa_pending_actions[i] = false;
+            was_blocked = true;
+        }
+    }
+    if (was_blocked) call_boss(modal_input_blocked, "K", modal_id);
+}
+
 static void
 process_cocoa_pending_actions(void) {
+    block_cocoa_actions_for_modal_popup();
     if (cocoa_pending_actions[PREFERENCES_WINDOW]) { call_boss(edit_config_file, NULL); }
     if (cocoa_pending_actions[NEW_OS_WINDOW]) { call_boss(new_os_window, NULL); }
     if (cocoa_pending_actions[CLOSE_OS_WINDOW]) { call_boss(close_os_window, NULL); }

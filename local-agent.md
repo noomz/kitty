@@ -1,9 +1,10 @@
-initialize_command: make debug
+initialize_command: make
 copy_resource: fonts
 copy_resource: bypy/b/linux/64/pkg/slang
 add_to_path: bypy/b/linux/64/pkg/slang/bin
 prepend_to_path: kitty/launcher
 pre_commit: ./autoformat
+pydep: sphinx-design
 
 # System Instructions & Project Context
 
@@ -22,11 +23,11 @@ You must always use the following custom scripts to build, verify, and test chan
 ### 🛠️ Build Commands
 Execute the following command to compile all modules and check for syntax or type errors. Do not try to build go code using `go build` or similar generic commands.
 ```bash
-make debug
+make
 ```
 
 When creating a work tree always copy the ./fonts directory, otherwise building
-in the work tree will fail.
+in the work tree will fail. If you need to create a debug build, use `make debug`.
 
 ### Lint commands
 
@@ -91,3 +92,6 @@ Before declaring a task complete, you must follow this exact verification lifecy
    them by running kitty and using the remote control API as described above.
 6. If the change you have made is user facing, and you are on master, update the docs/changelog.rst
    file with a brief description of your changes
+7. If you changed docs or added new options/cli flags or similar run:
+    make FAIL_WARN=1 docs
+    to make sure docs are not broken

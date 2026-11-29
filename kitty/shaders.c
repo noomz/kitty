@@ -37,6 +37,7 @@ enum {
     SCREENSHOT_PROGRAM,
     ROUNDED_RECT_PROGRAM,
     PADDING_PROGRAM,
+    FRAME_PROGRAM,
 
     CUSTOM_END_PROGRAM,
 
@@ -1152,14 +1153,8 @@ cell_update_uniform_block(
         line_for_cursor = screen_line_for_cursor(screen, cursor->x, cursor->y, &overlay_line_for_cursor);
         if (line_for_cursor) {
             colors_for_cell(line_for_cursor, cp, &cell_color_x, &cell_fg, &cell_bg, &reversed);
-            const CPUCell *cursor_cell;
-            const bool large_cursor = ((cursor_cell = &line_for_cursor->cpu_cells[cursor->x])->is_multicell) && cursor_cell->x == 0 && cursor_cell->y == 0;
-            if (large_cursor) {
-                // The cursor covers the cells of the char that are present, a
-                // char can be cut off at the edges of the screen or split by a
-                // smooth scroll region, with its other cells in the overflow buffers
-                const index_type num_rows = screen_multicell_char_rows_for_cursor(screen, cursor_cell, cursor->x, cursor->y);
-                const index_type num_cols = multicell_char_columns(line_for_cursor->cpu_cells, line_for_cursor->xnum, cursor->x).limit - cursor->x;
+            index_type num_rows, num_cols;
+            if (screen_large_cursor_extent(screen, line_for_cursor, cursor->x, cursor->y, &num_rows, &num_cols)) {
                 switch (cs) {
                     case CURSOR_BEAM: rd->cursor_y2 += num_rows - 1; break;
                     case CURSOR_UNDERLINE:
@@ -1371,15 +1366,15 @@ cell_prepare_to_render(ssize_t vao_idx, Screen *screen, FONTS_DATA_HANDLE fonts_
     const bool smooth_scroll_changed = screen_prepare_smooth_scroll_render(screen);
     const size_t num_strip_cells = screen->smooth_scroll_render.num_strip_cells;
 
-#define update_cell_data                                                                               \
-    {                                                                                                  \
-        const unsigned int render_lines = render_lines_for_screen(screen);                             \
-        sz = sizeof(CellGPUData) * (render_lines * screen->columns + num_strip_cells);                 \
-        address = alloc_and_map_vao_buffer_for_full_rewrite(vao_idx, sz, cell_data_buffer);            \
-        screen_update_cell_data(screen, address, fonts_data, disable_ligatures && cursor_pos_changed); \
-        unmap_vao_buffer(vao_idx, cell_data_buffer);                                                   \
-        address = NULL;                                                                                \
-        changed = true;                                                                                \
+#define update_cell_data                                                                                       \
+    {                                                                                                          \
+        const unsigned int render_lines = render_lines_for_screen(screen);                                     \
+        sz = sizeof(CellGPUData) * ((size_t)render_lines * (size_t)screen->columns + (size_t)num_strip_cells); \
+        address = alloc_and_map_vao_buffer_for_full_rewrite(vao_idx, sz, cell_data_buffer);                    \
+        screen_update_cell_data(screen, address, fonts_data, disable_ligatures && cursor_pos_changed);         \
+        unmap_vao_buffer(vao_idx, cell_data_buffer);                                                           \
+        address = NULL;                                                                                        \
+        changed = true;                                                                                        \
     }
 
     if (screen->paused_rendering.expires_at) {
@@ -2588,7 +2583,9 @@ draw_cells(
             ? (is_tab_bar || is_active_window ? 1.0f : inactive_text_alpha)
             : (is_tab_bar || (!is_single_window && is_active_window) || (is_single_window && screen->cursor_render_info.is_focused) ? 1.0f
                                                                                                                                     : inactive_text_alpha);
-    float bg_alpha = effective_os_window_alpha(os_window);
+    // The title bar of a floating window is part of it, so uses its opacity
+    const Window *floating_window = window && window->float_z ? window : (title_bar_of && title_bar_of->float_z ? title_bar_of : NULL);
+    const float bg_alpha = window_background_alpha(os_window, floating_window);
 
     color_type default_bg = cell_update_uniform_block(
         srd->vao_idx, screen, uniform_buffer, color_table_buffer, &screen->cursor_render_info, os_window, current_inactive_text_alpha, bg_alpha);
@@ -2614,9 +2611,11 @@ draw_cells(
         .grd = grman_render_data(grman),
         .window_logo = wl,
         .inactive_text_alpha = current_inactive_text_alpha,
-        .has_background_image = has_bgimage(os_window),
+        // Floating windows are drawn over other windows, so they draw their
+        // own background rather than letting the background image show through
+        .has_background_image = has_bgimage(os_window) && !floating_window,
         .background_color = default_bg,
-        .bg_alpha = effective_os_window_alpha(os_window),
+        .bg_alpha = bg_alpha,
         .now = now,
     };
     screen->reload_all_gpu_data = false;
@@ -2685,28 +2684,52 @@ create_border_vao(void) {
     return vao_idx;
 }
 
+static void
+point_border_attributes_at(ssize_t vao_idx, unsigned start) {
+    // Make instance i of the borders program read rect start + i
+    const size_t base = (size_t)start * sizeof(BorderRect);
+    set_vao_attribute(
+        vao_idx, 0, program_attribute_location(BORDERS_PROGRAM, "rect"), 4, GPU_ATTRIB_F32, sizeof(BorderRect), base + offsetof(BorderRect, left), 1);
+    set_vao_attribute(
+        vao_idx, 0, program_attribute_location(BORDERS_PROGRAM, "rect_color"), 1, GPU_ATTRIB_U32, sizeof(BorderRect), base + offsetof(BorderRect, color), 1);
+}
+
+// Draw count rects starting at start. floating_window is the floating window
+// the rects belong to, NULL for the rects not belonging to floating windows.
 void
 draw_borders(
-    ssize_t vao_idx,
-    unsigned int num_border_rects,
-    BorderRect *rect_buf,
-    bool rect_data_is_dirty,
+    BorderRects *br,
+    unsigned start,
+    unsigned count,
     color_type active_window_bg,
     unsigned int num_visible_windows,
     bool all_windows_have_same_bg,
-    OSWindow *w) {
-    float background_opacity = effective_os_window_alpha(w);
-    if (!num_border_rects) return;
-    bind_program(BORDERS_PROGRAM);
-    bind_vertex_array(vao_idx);
-    const bool has_background_image = has_bgimage(w);
-    if (has_background_image) background_opacity = OPT(background_tint) * OPT(background_tint_gaps);
-    if (rect_data_is_dirty) {
-        const size_t sz = sizeof(BorderRect) * num_border_rects;
-        void *borders_buf_address = alloc_and_map_vao_buffer(vao_idx, sz, 0);
-        if (borders_buf_address) memcpy(borders_buf_address, rect_buf, sz);
-        unmap_vao_buffer(vao_idx, 0);
+    OSWindow *w,
+    const Window *floating_window) {
+    if (br->is_dirty) {
+        br->is_dirty = false;
+        if (br->num_border_rects) {
+            const size_t sz = sizeof(BorderRect) * br->num_border_rects;
+            void *borders_buf_address = alloc_and_map_vao_buffer(br->vao_idx, sz, 0);
+            if (borders_buf_address) memcpy(borders_buf_address, br->rect_buf, sz);
+            unmap_vao_buffer(br->vao_idx, 0);
+        }
     }
+    if (!count || start + count > br->num_border_rects) return;
+    float background_opacity = effective_os_window_alpha(w);
+    bool blend = false;
+    if (floating_window) {
+        // Floating windows are drawn over other windows, so their background
+        // must be blended with what is below them when not opaque
+        background_opacity = floating_window->float_opacity;
+        blend = background_opacity < 1.f;
+    } else if (has_bgimage(w)) {
+        background_opacity = OPT(background_tint) * OPT(background_tint_gaps);
+        blend = true;
+    }
+    bind_program(BORDERS_PROGRAM);
+    bind_vertex_array(br->vao_idx);
+    point_border_attributes_at(br->vao_idx, start);
     uint32_t colors[9];
     populate_border_colors(colors, active_window_bg, num_visible_windows, all_windows_have_same_bg, w);
     void *colors_buf =
@@ -2716,17 +2739,68 @@ draw_borders(
     unmap_vao_buffer(shader_globals_vao_idx, BORDER_COLORS_GLOBAL_BUFFER);
     param_1f(program_param(BORDERS_PROGRAM, "background_opacity"), background_opacity);
     if (!w->needs_layers) gpu_set_srgb_output(true);
-    draw_quad(has_background_image, num_border_rects);
+    draw_quad(blend, count);
     if (!w->needs_layers) gpu_set_srgb_output(false);
     unbind_program();
     unbind_vertex_array();
 }
 
+static void
+draw_frame(const BorderRect *r, color_type color, color_type background, float background_opacity, const OSWindow *w) {
+    // Draw the frame of a floating window, see frame.slang. The quad covers the
+    // window and its shadow, clipped to the OS window.
+    const int extra_x = (int)r->shadow_blur + abs(r->shadow_dx), extra_y = (int)r->shadow_blur + abs(r->shadow_dy);
+    const int vw = (int)w->viewport_width, vh = (int)w->viewport_height;
+    const int left = MAX(0, (int)r->px.left - extra_x), top = MAX(0, (int)r->px.top - extra_y);
+    const int right = MIN(vw, (int)r->px.right + extra_x), bottom = MIN(vh, (int)r->px.bottom + extra_y);
+    if (right <= left || bottom <= top) return;
+    bind_program(FRAME_PROGRAM);
+#define P(name) program_param(FRAME_PROGRAM, #name)
+    param_2f(P(size), (float)(right - left), (float)(bottom - top));
+    param_2f(P(shadow_offset), (float)r->shadow_dx, (float)r->shadow_dy);
+    param_4f(P(rect), (float)((int)r->px.left - left), (float)((int)r->px.top - top), (float)((int)r->px.right - left), (float)((int)r->px.bottom - top));
+    param_4f(P(hole), (float)(r->hole.left - left), (float)(r->hole.top - top), (float)(r->hole.right - left), (float)(r->hole.bottom - top));
+    param_4f(P(params), (float)r->thickness, (float)r->radius, (float)r->style, (float)r->shadow_blur);
+    color_vec4(P(color), color, 1.f);
+    color_vec4(P(background_color), background, background_opacity);
+    color_vec4(P(shadow_color), r->shadow_color, r->shadow_blur ? r->shadow_opacity : 0.f);
+#undef P
+    save_viewport(left, top, right - left, bottom - top);
+    draw_quad(true, 0);
+    restore_viewport();
+}
+
 void
-draw_rounded_borders(BorderRects *br, color_type active_window_bg, unsigned int num_visible_windows, bool all_windows_have_same_bg, OSWindow *w) {
-    if (!br->num_rounded_rects) return;
+draw_rounded_borders(
+    BorderRects *br,
+    unsigned start,
+    unsigned count,
+    color_type active_window_bg,
+    unsigned int num_visible_windows,
+    bool all_windows_have_same_bg,
+    OSWindow *w,
+    const Window *floating_window) {
+    if (!br->num_rounded_rects || !count || start + count > br->num_border_rects) return;
     uint32_t colors[9];
     populate_border_colors(colors, active_window_bg, num_visible_windows, all_windows_have_same_bg, w);
+    if (floating_window) {
+        // Floating windows have frames, which draw their shadow, padding and border.
+        // The padding uses the current background of the window, which programs can change.
+        const Screen *s = floating_window->render_data.screen;
+        const color_type background =
+            s ? colorprofile_to_color(s->color_profile, s->color_profile->overridden.default_bg, s->color_profile->configured.default_bg).rgb : OPT(background);
+        bind_vertex_array(br->vao_idx);
+        if (!w->needs_layers) gpu_set_srgb_output(true);
+        for (unsigned i = start; i < start + count; i++) {
+            const BorderRect *r = br->rect_buf + i;
+            if (!r->is_frame) continue;
+            unsigned color_index = r->color & 0xff;
+            draw_frame(r, color_index == 3 ? r->color >> 8 : colors[MIN(color_index, 8u)], background, floating_window->float_opacity, w);
+        }
+        if (!w->needs_layers) gpu_set_srgb_output(false);
+        unbind_program();
+        return;
+    }
     // The corner regions between the rounded outline and its bounding rect
     // must be painted every frame: when not rendering in layers the
     // framebuffer is never cleared, kitty relies on full pixel coverage.
@@ -2735,7 +2809,7 @@ draw_rounded_borders(BorderRects *br, color_type active_window_bg, unsigned int 
     float corner_bg_alpha = has_bgimage(w) ? OPT(background_tint) * OPT(background_tint_gaps) : effective_os_window_alpha(w);
     bind_vertex_array(br->vao_idx);
     if (!w->needs_layers) gpu_set_srgb_output(true);
-    for (unsigned i = 0; i < br->num_border_rects; i++) {
+    for (unsigned i = start; i < start + count; i++) {
         const BorderRect *r = br->rect_buf + i;
         if (!r->radius || !r->thickness) continue;
         Viewport rect = {.left = r->px.left, .top = r->px.top, .width = r->px.right - r->px.left, .height = r->px.bottom - r->px.top};
@@ -3244,6 +3318,7 @@ describe_window_for_custom_shaders(const OSWindow *os_window, const Window *w, b
     if (s->command_state.running) flags |= 1u << 5;
     if (os_window->last_bell_window_id == w->id) flags |= 1u << 6;
     flags |= ((uint32_t)s->progress_previous_state & 7u) << 7;
+    if (w->float_z) flags |= 1u << 10;
     t[8] = flags;
     // The percentage is meaningful only in these states
 #define PERCENT(state, percent) ((state) == PROGRESS_STATE_SET || (state) == PROGRESS_STATE_PAUSED ? (uint32_t)(percent) : 0u)
@@ -3260,7 +3335,30 @@ describe_window_for_custom_shaders(const OSWindow *os_window, const Window *w, b
         t[10] = UINT32_MAX;
         t[11] = 0;
     }
-    for (unsigned i = 12; i < CUSTOM_SHADER_WINDOW_TEXELS; i++) t[i] = 0;
+    // The area covered by the window, left, top, right, bottom in pixels. For
+    // floating windows this is their frame, up to the outer edge of their
+    // border, their margin is transparent. For other windows it is the area
+    // including their padding.
+    const BorderRect *frame = NULL;
+    if (w->float_z && os_window->num_tabs > 0) {
+        const BorderRects *br = &os_window->tabs[os_window->active_tab].border_rects;
+        for (unsigned i = br->num_base_rects; i < br->num_border_rects && !frame; i++) {
+            if (br->rect_buf[i].owner == w->id && br->rect_buf[i].is_frame) frame = br->rect_buf + i;
+        }
+    }
+    if (frame) {
+        t[12] = frame->px.left;
+        t[13] = frame->px.top;
+        t[14] = frame->px.right;
+        t[15] = frame->px.bottom;
+    } else {
+        // t[4..7] are the padding as left, bottom, right, top
+        t[12] = g->left - MIN(g->left, t[4]);
+        t[13] = g->top - MIN(g->top, t[7]);
+        t[14] = g->right + t[6];
+        t[15] = g->bottom + t[5];
+    }
+    for (unsigned i = 16; i < CUSTOM_SHADER_WINDOW_TEXELS; i++) t[i] = 0;
 }
 
 // Upload the description of the visible windows of the active tab to the
@@ -3680,10 +3778,16 @@ run_custom_end_shader(OSWindow *os_window, float sx, float sy, monotonic_t now) 
     }
 }
 
-static void
-stop_os_window_rendering(OSWindow *os_window, Tab *tab, Window *active_window, monotonic_t now) {
+void
+draw_cursor_trail_if_needed(Tab *tab, Window *active_window) {
+    // Called by render_prepared_os_window() at the stacking level of the active
+    // window, so that floating windows above it hide the trail
     if (OPT(cursor_trail) && tab->cursor_trail.needs_render && !(custom_shaders.end.active && custom_shaders.end.bypass_builtin_trail))
         draw_cursor_trail(&tab->cursor_trail, active_window);
+}
+
+static void
+stop_os_window_rendering(OSWindow *os_window, Tab *tab UNUSED, Window *active_window UNUSED, monotonic_t now) {
     if (os_window->needs_layers) {
         float sx = global_state.layers_render_texture.width > 0 ? (float)os_window->viewport_width / (float)global_state.layers_render_texture.width : 1.f;
         float sy = global_state.layers_render_texture.height > 0 ? (float)os_window->viewport_height / (float)global_state.layers_render_texture.height : 1.f;
@@ -4348,6 +4452,7 @@ init_shaders(PyObject *module) {
     C(SCREENSHOT_PROGRAM);
     C(ROUNDED_RECT_PROGRAM);
     C(PADDING_PROGRAM);
+    C(FRAME_PROGRAM);
     C(CUSTOM_END_PROGRAM);
     C(MAX_CUSTOM_SHADER_GROUPS);
     C(MAX_SHADER_ANIM_USER_EVENTS);

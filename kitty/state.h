@@ -321,6 +321,12 @@ typedef struct DragRemoteItem {
 typedef struct Window {
     id_type id;
     bool visible;
+    // Non-zero for floating windows, their position in the stacking order of
+    // the floating windows in their tab, see set_floating_windows(). Floating
+    // windows are kept after all other windows in the windows array of a tab.
+    unsigned float_z;
+    // The background opacity of a floating window
+    float float_opacity;
     PyObject *title;
     WindowRenderData render_data;
     WindowRenderData window_title_render_data;
@@ -339,6 +345,8 @@ typedef struct Window {
     } size_mismatch_padding;
     ClickQueue click_queues[8];
     monotonic_t last_drag_scroll_at;
+    // When the user last pressed a key or mouse button in this window, zero if never
+    monotonic_t last_user_input_at;
     uint32_t last_special_key_pressed;
     WindowBarData title_bar_data, url_target_bar_data;
     id_type redirect_keys_to_overlay;
@@ -449,12 +457,28 @@ typedef struct BorderRect {
     long long border_type;
     bool horizontal;
     unsigned radius, thickness;
+    // The id of the floating window this rect belongs to, zero for all other rects
+    id_type owner;
+    // The frame of a floating window, which draws its shadow, padding and
+    // border, see frame.slang. The fields below are used only for frames.
+    bool is_frame;
+    unsigned style;
+    struct {
+        int left, top, right, bottom;
+    } hole;
+    unsigned shadow_blur;
+    int shadow_dx, shadow_dy;
+    color_type shadow_color;
+    float shadow_opacity;
 } BorderRect;
 
 typedef struct BorderRects {
     BorderRect *rect_buf;
     unsigned int num_border_rects, capacity;
     unsigned int num_rounded_rects;
+    // The rects not belonging to floating windows, these come first in rect_buf,
+    // followed by the rects of each floating window, contiguously
+    unsigned int num_base_rects;
     bool is_dirty;
     ssize_t vao_idx;
 } BorderRects;
@@ -491,6 +515,9 @@ typedef struct CursorTrail {
 typedef struct Tab {
     id_type id;
     unsigned int active_window, num_windows, capacity;
+    // The floating window that is a modal popup, it gets all input to its OS
+    // window while this tab is active, see modal_window_id()
+    id_type modal_window_id;
     Window *windows;
     BorderRects border_rects;
     CursorTrail cursor_trail;
@@ -739,6 +766,14 @@ effective_os_window_alpha(OSWindow *w) {
     return (!w->background_opacity.supports_transparency || w->background_opacity.os_forces_opaque) ? 1.f : w->background_opacity.alpha;
 }
 
+// The opacity of the background of a window: floating windows have their own,
+// which is applied when blending them over the windows below them, so it does
+// not depend on the OS window supporting transparency
+static inline float
+window_background_alpha(OSWindow *osw, const Window *w) {
+    return (w && w->float_z) ? w->float_opacity : effective_os_window_alpha(osw);
+}
+
 typedef struct GlobalState {
     Options opts;
 
@@ -879,8 +914,8 @@ OSWindow *add_os_window(void);
 OSWindow *current_os_window(void);
 void os_window_regions(const OSWindow *, Region *main, Region *tab_bar);
 bool drag_scroll(Window *, OSWindow *);
-void draw_borders(ssize_t vao_idx, unsigned int num_border_rects, BorderRect *rect_buf, bool rect_data_is_dirty, color_type, unsigned int, bool, OSWindow *w);
-void draw_rounded_borders(BorderRects *, color_type, unsigned int, bool, OSWindow *);
+void draw_borders(BorderRects *, unsigned start, unsigned count, color_type, unsigned int, bool, OSWindow *w, const Window *floating_window);
+void draw_rounded_borders(BorderRects *, unsigned start, unsigned count, color_type, unsigned int, bool, OSWindow *, const Window *floating_window);
 ssize_t create_cell_vao(void);
 ssize_t create_border_vao(void);
 void bind_shader_globals_to_current_context(void);
@@ -953,6 +988,7 @@ void dispatch_buffered_keys(Window *w);
 void free_buffered_keys(Window *w);
 bool screen_needs_rendering_in_layers(OSWindow *os_window, Window *w, Screen *screen);
 void setup_os_window_for_rendering(OSWindow *, Tab *, Window *, bool, monotonic_t);
+void draw_cursor_trail_if_needed(Tab *, Window *active_window);
 monotonic_t update_custom_shader_animations(ShaderAnimEventMask event_mask, monotonic_t now, OSWindow *os_window);
 void init_shader_animation_state(OSWindow *os_window);
 // Whether kitty draws its own progress bars, it does not when they are hidden or
@@ -975,6 +1011,30 @@ record_os_window_focus_change_for_shaders(OSWindow *osw, bool focused) {
     osw->shader_anim_event_registry = (osw->shader_anim_event_registry & ~(focused ? out : in)) | (focused ? in : out);
 }
 bool custom_shader_needs_render(const ShaderAnimState *before, const ShaderAnimState *after, ShaderAnimEventMask event_mask, monotonic_t now);
+
+// The modal popup in the active tab of the OS window, which gets all input to
+// the OS window, zero if there is none, see Tab.modal_window_id
+static inline id_type
+modal_window_id(const OSWindow *osw) {
+    if (!osw || !osw->num_tabs || osw->active_tab >= osw->num_tabs) return 0;
+    const Tab *t = osw->tabs + osw->active_tab;
+    if (!t->modal_window_id) return 0;
+    for (unsigned i = 0; i < t->num_windows; i++) {
+        if (t->windows[i].id == t->modal_window_id) return t->modal_window_id;
+    }
+    return 0;
+}
+
+// The modal popup in the OS window that has the focus, zero if there is none,
+// see modal_window_id()
+static inline id_type
+focused_os_window_modal_id(void) {
+    for (size_t i = 0; i < global_state.num_os_windows; i++) {
+        if (global_state.os_windows[i].is_focused) return modal_window_id(global_state.os_windows + i);
+    }
+    return 0;
+}
+
 void map_pointer_position(const OSWindow *os_window, double *x, double *y);
 void set_os_window_mouse_position(OSWindow *window, double x, double y);
 void swap_window_buffers(OSWindow *w);
