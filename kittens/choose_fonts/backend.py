@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, TypedDict
 
 from kitty.cli import create_default_opts
 from kitty.conf.utils import to_color
-from kitty.constants import kitten_exe
+from kitty.constants import is_macos, kitten_exe
 from kitty.fonts import Descriptor
 from kitty.fonts.common import (
     face_from_descriptor,
@@ -19,9 +19,15 @@ from kitty.fonts.common import (
     get_named_style,
     get_variable_data_for_descriptor,
     get_variable_data_for_face,
-    is_variable,
     spec_for_face,
 )
+# is_variable moved out of kitty.fonts.common into the per-platform module;
+# common.py now only declares it under TYPE_CHECKING, so importing it from there
+# raises ImportError at runtime (kitty +list-fonts / choose-fonts were dead).
+if is_macos:
+    from kitty.fonts.core_text import is_variable
+else:
+    from kitty.fonts.fontconfig import is_variable
 from kitty.fonts.features import Type, known_features
 from kitty.fonts.list import create_family_groups
 from kitty.fonts.render import display_bitmap
