@@ -452,6 +452,14 @@ when switching between the main and alternate screens, when the terminal is
 resized and when the font size changes, as the offsets of the regions are in
 pixels.
 
+Switching screens removes the regions even when it is done by another
+program. For example, a program that uses regions in the main screen and
+runs a child program, such as an editor, that uses the alternate screen,
+finds its regions removed when the child program exits, even though the
+contents of the main screen are unchanged. Such a program should
+:ref:`query <smooth_scroll_region_query>` its regions when it resumes and
+define them again if they were removed.
+
 Interactions with other features
 ------------------------------------
 

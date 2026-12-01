@@ -234,6 +234,10 @@ Detailed list of changes
 - Fix selections jumping to other text when only part of the screen scrolls
   (:iss:`10930`)
 
+- OpenGL: Report the error and exit cleanly instead of crashing when the
+  driver fails to map a GPU buffer, for example when it is out of memory
+  (:iss:`10976`)
+
 - Fix various text rendering issues: pointed Hebrew and Arabic lam-alef
   ligatures being grouped with the wrong cells (:iss:`10891`), combining chars
   at the start of a soft wrapped line not being drawn (:iss:`10929`), the
@@ -272,6 +276,9 @@ Detailed list of changes
   shell being saved instead of that of the shell, so the restored shell started
   in the wrong directory (:iss:`10964`)
 
+- Fix a crash when rendering long runs of text in a smaller area with the
+  :doc:`text sizing protocol </text-sizing-protocol>` (:pull:`10968`)
+
 - Linux: Desktop notifications: Look up icons in the configured icon theme,
   not just the default one
 
@@ -284,6 +291,12 @@ Detailed list of changes
   touchpad and a mouse wheel are used (:iss:`10938`)
 
 - macOS: Fix notification urgency being ignored
+
+- Bash integration: Fix prompts whose last newline is inside a command
+  substitution being garbled or producing errors
+
+- macOS: Fix the Paste menu and its keyboard shortcut not working with non-text
+  clipboard data when the terminal application enables enhanced paste events.
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

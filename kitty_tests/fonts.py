@@ -22,6 +22,7 @@ from kitty.fast_data_types import (
     sprite_idx_to_pos,
     sprite_map_set_layout,
     sprite_map_set_limits,
+    test_canvas_size,
     test_render_line,
     test_shape,
     test_sprite_position_increment,
@@ -1432,6 +1433,29 @@ class Rendering(FontBaseTest):
         self.ae(coalesce_symbol_maps(q), {(1, 4): 'a', (5, 5): 'b'})
         q = {(0, 30): 'a', (10, 10): 'b', (11, 11): 'b', (2, 2): 'c', (1, 1): 'c'}
         self.ae(coalesce_symbol_maps(q), {(0, 0): 'a', (1, 2): 'c', (3, 9): 'a', (10, 11): 'b', (12, 30): 'a'})
+
+
+class LargeFontRendering(FontBaseTest):
+    # With large cells and a small subscale, the scratch area used to render into a smaller
+    # area is much larger than the canvas needed for the scaled cells
+    font_size = 40.0
+
+    def test_subscaled_rendering_of_long_group(self):
+        # Regression test for rendering past the end of the canvas. The = are rendered as a single
+        # ligature group, which is too large for the canvas of a new font group.
+        n = 1001
+        s = self.create_screen(cols=n + 1, lines=1, scrollback=0)
+        parse_bytes(s, f'\x1b]66;n=2:d=15;{"=" * n}\x07'.encode())
+        line = s.line(0)
+        test_render_line(line)
+        # The glyphs are rendered into scratch after the image of the group, which is
+        # at least as large as the unscaled cells, so the canvas must have grown to
+        # hold both. It must not get the much larger slack of the cell based estimate.
+        image_size = 4 * n * self.cell_width * self.cell_height
+        self.assertGreater(test_canvas_size(), image_size)
+        self.assertLess(test_canvas_size(), 3 * image_size)
+        sprites = (self.sprites[sprite_idx_to_pos(line.sprite_at(x), setup_for_testing.xnum, setup_for_testing.ynum)] for x in range(n))
+        self.assertTrue(any(any(sprite) for sprite in sprites), 'the group was not rendered')
 
 
 class BidiRenderingBase(FontBaseTest):

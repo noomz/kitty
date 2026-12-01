@@ -1443,10 +1443,21 @@ class Tab:  # {{{
     def close_other_windows_in_tab(self) -> None:
         if len(self.windows) > 1:
             active_window = self.active_window
-            # The OS window docks do not belong to this tab
+            keep = {active_window.id} if active_window is not None else set()
+            if active_window is not None and self.windows.active_attached is not None and not self.windows.is_in_os_window_scope(active_window):
+                # The active dock or float would be closed along with its owner or
+                # the last normal window, so keep the normal window it is attached
+                # to, or for a tab dock or float, the active normal window.
+                if (host := self.windows.active_main_window) is not None:
+                    keep.add(host.id)
+            # The OS window docks and floats do not belong to this tab
+            removed = False
             for window in tuple(self.windows.iter_tab_windows()):
-                if window is not active_window:
-                    self.remove_window(window)
+                if window.id not in keep:
+                    self.remove_window(window, do_post_removal_update=False)
+                    removed = True
+            if removed:
+                self.post_window_removal_update()
 
     def move_window_to_top_of_group(self, window: Window) -> bool:
         return self.windows.move_window_to_top_of_group(window)

@@ -99,7 +99,6 @@ typedef struct {
 typedef struct Canvas {
     pixel *buf;
     uint8_t *alpha_mask;
-    unsigned current_cells, alloced_cells, alloced_scale, current_scale;
     size_t size_in_bytes, alpha_mask_sz_in_bytes;
 } Canvas;
 
@@ -263,31 +262,39 @@ python_send_to_gpu(FontGroup *fg, sprite_index idx, pixel *buf) {
     else Py_DECREF(ret);
 }
 
+static size_t
+canvas_size_for(const FontGroup *fg, unsigned cells, unsigned scale) {
+    return sizeof(fg->canvas.buf[0]) * 3u * cells * fg->fcm.cell_width * (fg->fcm.cell_height + 1) * scale * scale;
+}
+
+// Grow the canvas to hold at least cells at scale and min_size_in_bytes, without clearing it
 static void
-ensure_canvas_can_fit(FontGroup *fg, unsigned cells, unsigned scale) {
-#define cs(cells, scale) (sizeof(fg->canvas.buf[0]) * 3u * cells * fg->fcm.cell_width * (fg->fcm.cell_height + 1) * scale * scale)
-    size_t size_in_bytes = cs(cells, scale);
-    if (size_in_bytes > fg->canvas.size_in_bytes) {
+reserve_canvas(FontGroup *fg, unsigned cells, unsigned scale, size_t min_size_in_bytes) {
+    const size_t estimate = canvas_size_for(fg, cells, scale);
+    if (MAX(estimate, min_size_in_bytes) > fg->canvas.size_in_bytes) {
         free(fg->canvas.buf);
-        fg->canvas.alloced_cells = MAX(8u, cells + 4u);
-        fg->canvas.alloced_scale = MAX(scale, 4u);
-        fg->canvas.size_in_bytes = cs(fg->canvas.alloced_cells, fg->canvas.alloced_scale);
+        // Leave room for larger groups, so that the canvas is not reallocated for each of them. A minimum size larger
+        // than the estimate is an exact requirement, so it gets less room than the generous estimate.
+        if (min_size_in_bytes > estimate) fg->canvas.size_in_bytes = min_size_in_bytes + min_size_in_bytes / 2;
+        else fg->canvas.size_in_bytes = canvas_size_for(fg, MAX(8u, cells + 4u), MAX(scale, 4u));
         fg->canvas.buf = malloc(fg->canvas.size_in_bytes);
         if (!fg->canvas.buf) fatal("Out of memory allocating canvas");
     }
-    fg->canvas.current_cells = cells;
-    fg->canvas.current_scale = scale;
-    if (fg->canvas.buf) memset(fg->canvas.buf, 0, cs(cells, scale));
-#undef cs
-    size_in_bytes = (sizeof(fg->canvas.alpha_mask[0]) * SUPERSAMPLE_FACTOR * SUPERSAMPLE_FACTOR * 2 * fg->fcm.cell_width * fg->fcm.cell_height * scale * scale);
-    if (size_in_bytes > fg->canvas.alpha_mask_sz_in_bytes) {
+    const size_t mask_size_in_bytes =
+        sizeof(fg->canvas.alpha_mask[0]) * SUPERSAMPLE_FACTOR * SUPERSAMPLE_FACTOR * 2 * fg->fcm.cell_width * fg->fcm.cell_height * scale * scale;
+    if (mask_size_in_bytes > fg->canvas.alpha_mask_sz_in_bytes) {
         free(fg->canvas.alpha_mask);
-        fg->canvas.alpha_mask_sz_in_bytes = size_in_bytes;
+        fg->canvas.alpha_mask_sz_in_bytes = mask_size_in_bytes;
         fg->canvas.alpha_mask = malloc(fg->canvas.alpha_mask_sz_in_bytes);
         if (!fg->canvas.alpha_mask) fatal("Out of memory allocating canvas");
     }
 }
 
+static void
+ensure_canvas_can_fit(FontGroup *fg, unsigned cells, unsigned scale) {
+    reserve_canvas(fg, cells, scale, 0);
+    if (fg->canvas.buf) memset(fg->canvas.buf, 0, canvas_size_for(fg, cells, scale));
+}
 
 static void
 save_window_font_groups(void) {
@@ -1164,9 +1171,15 @@ apply_scale_to_font_group(FontGroup *fg, RunFont *rf) {
 #undef apply_scaling
 }
 
+// The size in pixels of a sprite, including the extra row for the underline exclusion zone
+static unsigned
+sprite_size_with_exclusion_zone(FontCellMetrics fcm) {
+    return fcm.cell_width * (fcm.cell_height + 1);
+}
+
 static pixel *
 pointer_to_space_for_last_sprite(Canvas *canvas, FontCellMetrics fcm, unsigned *sz) {
-    *sz = fcm.cell_width * (fcm.cell_height + 1);
+    *sz = sprite_size_with_exclusion_zone(fcm);
     return canvas->buf + (canvas->size_in_bytes / sizeof(canvas->buf[0]) - *sz);
 }
 
@@ -1351,10 +1364,9 @@ render_box_cell(FontGroup *fg, RunFont rf, CPUCell *cpu_cell, GPUCell *gpu_cell,
     // must be calculated before apply_scale_to_font_group() as it changes fg->font_sz_in_pts
     const double line_scale = line_thickness_scale_for_font_size((FONTS_DATA_HANDLE)fg);
     float scale = apply_scale_to_font_group(fg, &rf);
-    ensure_canvas_can_fit(fg, num_glyphs + 1, rf.scale);
+    reserve_canvas(fg, num_glyphs + 1, rf.scale, 0); // the alpha mask is rendered into at the scaled size
     FontCellMetrics scaled_metrics = fg->fcm;
     if (scale != 1) apply_scale_to_font_group(fg, NULL);
-    ensure_canvas_can_fit(fg, num_glyphs + 1, rf.scale); // in case unscaled size is larger is than scaled size
     unsigned mask_stride = scaled_metrics.cell_width * num_glyphs, right_shift = 0;
     if (rf.subscale_n && rf.subscale_d && rf.align.horizontal && scaled_metrics.cell_width <= unscaled_metrics.cell_width) {
         int delta = unscaled_metrics.cell_width * num_cells - mask_stride;
@@ -1364,6 +1376,12 @@ render_box_cell(FontGroup *fg, RunFont rf, CPUCell *cpu_cell, GPUCell *gpu_cell,
             mask_stride += delta;
         }
     }
+    // The canvas holds the image of the cells, at a stride of mask_stride, and at its end the space cells are extracted
+    // to, see pointer_to_space_for_last_sprite(). Extracting reads up to num_cells unscaled cell widths into each row,
+    // which can be more than mask_stride.
+    const size_t image_size = (size_t)MAX(mask_stride, unscaled_metrics.cell_width * num_cells) * scaled_metrics.cell_height;
+    reserve_canvas(fg, num_glyphs + 1, rf.scale, sizeof(pixel) * (image_size + sprite_size_with_exclusion_zone(unscaled_metrics)));
+    memset(fg->canvas.buf, 0, sizeof(pixel) * image_size);
     Region src = {.right = scaled_metrics.cell_width, .bottom = scaled_metrics.cell_height}, dest = src;
     for (unsigned i = 0, cnum = 0; i < num_glyphs; i++) {
         unsigned int ch = global_glyph_render_scratch.lc->chars[cnum++];
@@ -1597,7 +1615,6 @@ render_registered_glyph(FontGroup *fg, RunFont rf, CPUCell *cpu_cell, GPUCell *g
     const float scale = apply_scale_to_font_group(fg, &rf);
     const FontCellMetrics scaled_metrics = fg->fcm;
     if (scale != 1) apply_scale_to_font_group(fg, NULL);
-    ensure_canvas_can_fit(fg, num_cols + 1, rf.scale);
     const unsigned glyph_w = scaled_metrics.cell_width * glyph_width, glyph_h = scaled_metrics.cell_height;
     const unsigned full_width = unscaled_metrics.cell_width * num_cols;
     unsigned right_shift = 0;
@@ -1606,6 +1623,11 @@ render_registered_glyph(FontGroup *fg, RunFont rf, CPUCell *cpu_cell, GPUCell *g
         if (rf.align.horizontal == 2) right_shift /= 2;
     }
     const unsigned stride = MAX(glyph_w + right_shift, full_width);
+    // The canvas holds the image of the glyph, at a stride of stride, and at its end the space cells are extracted to,
+    // see pointer_to_space_for_last_sprite()
+    const size_t image_size = (size_t)stride * glyph_h, layout_size_in_bytes = sizeof(pixel) * (image_size + sprite_size_with_exclusion_zone(unscaled_metrics));
+    reserve_canvas(fg, num_cols + 1, rf.scale, layout_size_in_bytes);
+    memset(fg->canvas.buf, 0, sizeof(pixel) * image_size);
     VGRender r;
     switch (vg_render(g, glyph_w, glyph_h, &r)) {
         case VG_RENDER_OK: break;
@@ -1622,7 +1644,8 @@ render_registered_glyph(FontGroup *fg, RunFont rf, CPUCell *cpu_cell, GPUCell *g
             return;
     }
     const bool fg_mix = r.color && r.fg;
-    RAII_ALLOC(pixel, fg_buf, fg_mix ? calloc(1, fg->canvas.size_in_bytes) : NULL);
+    // The foreground weights use the same layout as the canvas, which can be much smaller than the canvas
+    RAII_ALLOC(pixel, fg_buf, fg_mix ? calloc(1, layout_size_in_bytes) : NULL);
     if (fg_mix && !fg_buf) {
         vg_render_free(&r);
         PyErr_NoMemory();
@@ -1635,7 +1658,7 @@ render_registered_glyph(FontGroup *fg, RunFont rf, CPUCell *cpu_cell, GPUCell *g
     dest.right = full_width;
     calculate_regions_for_line(rf, unscaled_metrics.cell_height, &src, &dest);
     const DecorationMetadata dm = index_for_decorations(fg, rf, src, dest, scaled_metrics);
-    Canvas fg_canvas = {.buf = fg_buf, .size_in_bytes = fg->canvas.size_in_bytes};
+    Canvas fg_canvas = {.buf = fg_buf, .size_in_bytes = layout_size_in_bytes};
     for (unsigned i = 0; i < num_cols; i++) {
         if (!sp(i)->rendered) {
             // The foreground weight sprite of a glyph with foreground mixing
@@ -1811,11 +1834,27 @@ render_group(
         return;
     }
 
-    ensure_canvas_can_fit(fg, MAX(num_cells, num_scaled_cells) + 1, rf.scale);
-    if (rendering_in_smaller_area) ensure_canvas_can_fit(fg, 2 * num_cells + 1, (unsigned)ceil(scale)); // scratch space
-    // The scratch area must start after the last row that is copied back into the canvas from it, otherwise
-    // the copy will overwrite not yet copied rows of the scratch area.
-    pixel *scratch = fg->canvas.buf + canvas_width * MAX(unscaled_metrics.cell_height, scaled_metrics.cell_height);
+    // Layout of the canvas, in pixels:
+    // * [0, image_size): the image of the group, with one more row for the underline exclusion zone, which is read
+    //   when a cell is sent to the GPU straight from the canvas. Glyphs are rendered here at a stride of
+    //   scaled_canvas_width, unless they are rendered into scratch.
+    // * [scratch_offset, scratch_offset + render_size): scratch, used when rendering into a smaller area with a
+    //   different stride. Glyphs are rendered here and their rows copied to the start of the canvas, at a stride of
+    //   canvas_width. It starts after the image, so that the copies do not overwrite rows not yet copied.
+    // * The last sprite_size pixels: where cells are extracted to, see pointer_to_space_for_last_sprite(). They are
+    //   after the image and scratch, as both are read while cells are extracted.
+    const bool use_scratch = rendering_in_smaller_area && canvas_width != scaled_canvas_width;
+    const size_t render_size = (size_t)scaled_canvas_width * scaled_metrics.cell_height;
+    const size_t image_size = (size_t)MAX(canvas_width, scaled_canvas_width) * (MAX(unscaled_metrics.cell_height, scaled_metrics.cell_height) + 1);
+    const size_t scratch_offset = use_scratch ? image_size : 0;
+    const size_t sprite_size = sprite_size_with_exclusion_zone(unscaled_metrics);
+    reserve_canvas(fg, MAX(num_cells, num_scaled_cells) + 1, rf.scale, sizeof(pixel) * (image_size + (use_scratch ? render_size : 0) + sprite_size));
+    // Clear only what is read before being written: the area glyphs are rendered into, and without scratch the whole
+    // image, as the underline exclusion zone row may be sent to the GPU. Rows copied from scratch overwrite the rows of
+    // the image that are read when scratch is used and extracting a cell clears the space it is extracted to.
+    if (use_scratch) memset(fg->canvas.buf + scratch_offset, 0, sizeof(pixel) * render_size);
+    else memset(fg->canvas.buf, 0, sizeof(pixel) * image_size);
+    pixel *canvas = fg->canvas.buf + scratch_offset;
     text_in_cell(cpu_cells, tc, global_glyph_render_scratch.lc);
     bool is_only_filled_boxes = false;
     if (global_glyph_render_scratch.lc->chars[0] == 0x2588) {
@@ -1826,7 +1865,6 @@ render_group(
     }
     bool was_colored = !is_only_filled_boxes && has_emoji_presentation(cpu_cells, global_glyph_render_scratch.lc);
     GlyphRenderInfo ri = {0};
-    pixel *canvas = rendering_in_smaller_area && canvas_width != scaled_canvas_width ? scratch : fg->canvas.buf;
     if (is_only_filled_boxes) { // special case rendering of █ for tests
         render_filled_sprite(canvas, num_glyphs, scaled_metrics, num_scaled_cells);
         ri.canvas_width = canvas_width;
@@ -1852,17 +1890,15 @@ render_group(
     }
     // printf("num_cells: %u num_scaled_cells: %u num_glyphs: %u scale: %f unscaled: %ux%u scaled: %ux%u rendered_width: %d\n", num_cells, num_scaled_cells,
     // num_glyphs, scale, unscaled_metrics.cell_width, unscaled_metrics.cell_height, scaled_metrics.cell_width, scaled_metrics.cell_height, ri.rendered_width);
-    if (canvas == scratch) {
-        if (canvas_width != scaled_canvas_width) {
-            unsigned stride = MIN(canvas_width, scaled_canvas_width);
-            for (unsigned y = 0; y < scaled_metrics.cell_height; y++) {
-                pixel *dest_row = fg->canvas.buf + y * canvas_width;
-                memcpy(dest_row, canvas + y * scaled_canvas_width, sizeof(pixel) * stride);
-                if (scaled_canvas_width < canvas_width) memset(dest_row + scaled_canvas_width, 0, sizeof(pixel) * (canvas_width - scaled_canvas_width));
-            }
-            ri.canvas_width = canvas_width;
-            scaled_canvas_width = canvas_width;
-        } else memcpy(fg->canvas.buf, canvas, sizeof(pixel) * canvas_width * scaled_metrics.cell_height);
+    if (use_scratch) {
+        unsigned stride = MIN(canvas_width, scaled_canvas_width);
+        for (unsigned y = 0; y < scaled_metrics.cell_height; y++) {
+            pixel *dest_row = fg->canvas.buf + y * canvas_width;
+            memcpy(dest_row, canvas + y * scaled_canvas_width, sizeof(pixel) * stride);
+            if (scaled_canvas_width < canvas_width) memset(dest_row + scaled_canvas_width, 0, sizeof(pixel) * (canvas_width - scaled_canvas_width));
+        }
+        ri.canvas_width = canvas_width;
+        scaled_canvas_width = canvas_width;
         canvas = fg->canvas.buf;
     }
     const bool subscaled = rf.subscale_n && rf.subscale_d;
@@ -3308,6 +3344,15 @@ set_send_sprite_to_gpu(PyObject UNUSED *self, PyObject *func) {
 }
 
 static PyObject *
+test_canvas_size(PyObject UNUSED *self, PyObject UNUSED *args) {
+    if (!num_font_groups) {
+        PyErr_SetString(PyExc_RuntimeError, "must create font group first");
+        return NULL;
+    }
+    return PyLong_FromSize_t(font_groups->canvas.size_in_bytes);
+}
+
+static PyObject *
 test_render_line(PyObject UNUSED *self, PyObject *args) {
     PyObject *line;
     const char *levels = NULL;
@@ -3667,6 +3712,7 @@ static PyMethodDef module_methods[] = {
     METHODB(test_shape, METH_VARARGS),
     METHODB(current_fonts, METH_VARARGS),
     METHODB(test_render_line, METH_VARARGS),
+    METHODB(test_canvas_size, METH_NOARGS),
     METHODB(get_fallback_font, METH_VARARGS),
     {"specialize_font_descriptor", (PyCFunction)pyspecialize_font_descriptor, METH_VARARGS, ""},
     {"render_box_char", (PyCFunction)pyrender_box_char, METH_VARARGS, ""},
