@@ -59,12 +59,20 @@ If none of these are present, the path to the file is added to the end. Use :cod
 literal :code:`%`. Programs that accept
 only a single file are run once for every file. Prefix the program with :code:`terminal:` to run it in a
 terminal, useful for terminal programs such as editors. Alternately, use :code:`desktop:application-id` to open
-with an installed application, for example: :code:`desktop:org.kde.okular`. Examples::
+with an installed application, for example: :code:`desktop:org.kde.okular`.
+
+Environment variables in the program and its arguments, of the form :code:`$VAR`,
+:code:`${VAR}` or :code:`${VAR:-default}`, are expanded when the program is run, as in
+the shell. They are not expanded inside single quotes, or when preceded by a
+backslash. Use :code:`$$` for a literal :code:`$`. An argument that is only an unquoted variable,
+such as :code:`$EDITOR`, is split into multiple arguments, so that, for example,
+:code:`EDITOR="nvim -p"` works. Examples::
 
     open_with mime:image/* imv %F
     open_with ext:pdf,epub zathura %f
     open_with glob:~/notes/** terminal:nvim %F
     open_with scheme:https,http desktop:firefox
+    open_with mime:text/* kitty --detach $EDITOR %f
 """,
 )
 
@@ -204,6 +212,35 @@ type=bool-set
 When opening files, always ask which application to use, even if one is known.
 
 
+--wait
+type=bool-set
+When opening files, wait for the programs used to open the files to exit, before exiting. Useful when
+the files are temporary and are deleted as soon as this command returns, for
+example, when used in a mailcap file. Applications are not started via D-Bus when
+waiting, since there is no process to wait for. Note that some programs, such as
+those that pass the file to an already running instance of themselves, exit
+immediately, in which case there is nothing to wait for. Has no effect on other actions.
+See also :option:`--wait-exit-code`.
+
+
+--wait-exit-code
+choices=xdg-open,program
+default=xdg-open
+The exit code to use when waiting for the opened programs with :option:`--wait`.
+:code:`xdg-open` uses the same exit codes as :program:`xdg-open`, which indicate
+whether the files were opened successfully, ignoring the exit status of the programs.
+:code:`program` instead exits with the exit status of the program that opened the files,
+useful when replacing scripts that ran the program directly. If several programs are
+run, the first non-zero exit status, in the order the programs were started, is used.
+Programs killed by a signal give 128 plus the signal number, as in the shell.
+Failures to open the files, such as missing files or programs that could not be started,
+still result in the :program:`xdg-open` exit codes. Applications whose exit status cannot
+be known are not started and result in a launch failure. These are applications that can
+only be started via D-Bus, since they have no :code:`Exec` line, and on macOS, :code:`.app`
+bundles, since :program:`open` cannot report the application's exit status. Use :code:`xdg-open`
+to open such applications.
+
+
 --ask-in
 choices=auto,terminal,panel
 default=auto
@@ -235,7 +272,8 @@ choices=text,json
 default=text
 The format in which to write the output. The :code:`text` format is :code:`desktop:` followed
 by the id of the chosen application, or the chosen command line. The :code:`json` format
-is an object with the key :code:`choice` containing either :code:`desktop_id` or :code:`cmdline`
+is an object with the key :code:`choice` containing either :code:`desktop_id` or :code:`cmdline`,
+which is a list of shell words with their quoting intact and environment variables not expanded,
 and the key :code:`remember` indicating if the user chose to remember the choice. When running in kitty,
 it also has the key :code:`activation_token` with an XDG activation token, for the chosen application to
 get keyboard focus when launched.
@@ -288,10 +326,11 @@ Open the specified files or URLs with the appropriate application, as a replacem
 type of file. Applications are found the same way as the KDE and GNOME desktops do, from
 the installed :file:`.desktop` files and the :file:`mimeapps.list` files. Use
 :option:`--action` to instead choose an application and print it, list the applications
-that can open the files, forget remembered choices, etc.
+that can open the files, forget remembered choices, etc. Use :code:`-` to read the
+files or URLs, one per line, from STDIN.
 """
 
-usage = '[file or URL ...]'
+usage = '[file or URL or - ...]'
 
 
 def main(args: list[str]) -> None:

@@ -1995,15 +1995,27 @@ drop_selection_notify(_GLFWwindow *window, XEvent *event) { // requested drop da
 // }}}
 #undef dnd
 
+// A reloaded xkb state is seeded from the server's *current* modifiers, which
+// can be ahead of the queued key event that triggered the reload (e.g. a device
+// switch followed by a burst of XTEST keys from a text expander), making earlier
+// queued keys appear shifted. Re-seed from the event's own state instead. Only
+// the effective mask is known here; the next XkbStateNotify restores the split.
+static void
+seed_xkb_modifiers_from_key_event(const XKeyEvent *ev) {
+    // the low 8 bits of the core state are the real modifiers, which are xkb modifier indices 0-7
+    glfw_xkb_update_modifiers(&_glfw.x11.xkb, ev->state & 0xff, 0, 0, 0, 0, XkbGroupForCoreState(ev->state));
+}
+
 // Process the specified X event
 //
 static void
 processEvent(XEvent *event) {
     static bool keymap_dirty = false;
-#define UPDATE_KEYMAP_IF_NEEDED                        \
-    if (keymap_dirty) {                                \
-        keymap_dirty = false;                          \
-        glfw_xkb_compile_keymap(&_glfw.x11.xkb, NULL); \
+// after_reload is run only if the keymap was successfully reloaded
+#define UPDATE_KEYMAP_IF_NEEDED(after_reload)                            \
+    if (keymap_dirty) {                                                  \
+        keymap_dirty = false;                                            \
+        if (glfw_xkb_compile_keymap(&_glfw.x11.xkb, NULL)) after_reload; \
     }
 
     if (_glfw.x11.randr.available) {
@@ -2106,7 +2118,7 @@ processEvent(XEvent *event) {
                 return;
             }
             case XkbStateNotify: {
-                UPDATE_KEYMAP_IF_NEEDED;
+                UPDATE_KEYMAP_IF_NEEDED((void)0);
                 XkbStateNotifyEvent *state_event = (XkbStateNotifyEvent *)kb_event;
                 glfw_xkb_update_modifiers(
                     &_glfw.x11.xkb,
@@ -2135,15 +2147,15 @@ processEvent(XEvent *event) {
         }
 
         case KeyPress: {
-            UPDATE_KEYMAP_IF_NEEDED;
+            UPDATE_KEYMAP_IF_NEEDED(seed_xkb_modifiers_from_key_event(&event->xkey));
             x11_cancel_scroll_gesture();
             glfw_cancel_momentum_scroll();
-            glfw_xkb_handle_key_event(window, &_glfw.x11.xkb, event->xkey.keycode, GLFW_PRESS);
+            glfw_xkb_handle_x11_key_event(window, &_glfw.x11.xkb, &event->xkey, GLFW_PRESS);
             return;
         }
 
         case KeyRelease: {
-            UPDATE_KEYMAP_IF_NEEDED;
+            UPDATE_KEYMAP_IF_NEEDED(seed_xkb_modifiers_from_key_event(&event->xkey));
             x11_cancel_scroll_gesture();
             glfw_cancel_momentum_scroll();
             if (!_glfw.x11.xkb.detectable) {
@@ -2172,7 +2184,7 @@ processEvent(XEvent *event) {
                 }
             }
 
-            glfw_xkb_handle_key_event(window, &_glfw.x11.xkb, event->xkey.keycode, GLFW_RELEASE);
+            glfw_xkb_handle_x11_key_event(window, &_glfw.x11.xkb, &event->xkey, GLFW_RELEASE);
             return;
         }
 

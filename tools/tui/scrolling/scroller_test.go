@@ -134,6 +134,43 @@ func TestScroller(t *testing.T) {
 	check(43, 0, painted{0, 43}, painted{1, 44}, painted{2, 45}, painted{3, 46}, painted{4, 47}, painted{5, 48})
 }
 
+func TestHandlePixelWheel(t *testing.T) {
+	s, lp, _ := new_test_scroller(true)
+	s.SetGeometry(0, 2, 10, 5, 11)
+	s.Draw(lp)
+	ev := loop.MouseEvent{Event_type: loop.MOUSE_WHEEL, Wheel: loop.WheelEvent{Unit: loop.WHEEL_UNIT_PIXELS, DY: 15}}
+	check := func(pos int, changed bool) {
+		t.Helper()
+		wheel, moved := s.HandleWheel(lp, &ev, 3)
+		if !wheel || moved != changed || s.Position() != pos {
+			t.Fatalf("wheel=%v moved=%v position=%d; expected moved=%v position=%d", wheel, moved, s.Position(), changed, pos)
+		}
+	}
+	check(15, true)
+	ev.Wheel.DY = -15
+	check(0, true)
+	check(0, false)
+	ev.Wheel.DY, ev.Wheel.Multiplier = 1, 0.5
+	check(0, false)
+	check(1, true)
+	// Multipliers that are inexact in binary must not lose a pixel
+	ev.Wheel.Multiplier = 0.1
+	for range 9 {
+		check(1, false)
+	}
+	check(2, true)
+	ev.Wheel = loop.WheelEvent{Unit: loop.WHEEL_UNIT_V120, DY: 120, Multiplier: 2}
+	check(24, true)
+	// Neither must fractional lines: three thirds of a line is 11 pixels
+	ev.Wheel.DY, ev.Wheel.Multiplier = 40, 1
+	check(27, true)
+	check(31, true)
+	check(35, true)
+	if _, _, ok := ev.Wheel.PixelDeltas(); ok {
+		t.Fatal("PixelDeltas() succeeded for a non-pixel wheel event")
+	}
+}
+
 func TestScrollerFallback(t *testing.T) {
 	s, lp, p := new_test_scroller(false)
 	s.Draw(lp)

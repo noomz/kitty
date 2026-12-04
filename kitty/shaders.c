@@ -2653,7 +2653,11 @@ populate_border_colors(uint32_t colors[9], color_type active_window_bg, unsigned
     colors[2] = OPT(inactive_border_color);
     colors[3] = 0;
     colors[4] = OPT(bell_border_color);
-    colors[5] = OPT(tab_bar_background);
+    // The current default background of the tab bar, which can differ from
+    // tab_bar_background as it can be changed for a single tab bar
+    const Screen *tab_bar = w->tab_bar_render_data.screen;
+    const ColorProfile *tcp = tab_bar ? tab_bar->color_profile : NULL;
+    colors[5] = tcp ? resolved_dynamic_color(tcp, tcp->overridden.default_bg, tcp->configured.default_bg, OPT(background)) : OPT(background);
     colors[6] = OPT(tab_bar_margin_color);
     colors[7] = w->tab_bar_edge_color.left;
     colors[8] = w->tab_bar_edge_color.right;
@@ -2716,7 +2720,7 @@ draw_borders(
         }
     }
     if (!count || start + count > br->num_border_rects) return;
-    float background_opacity = effective_os_window_alpha(w);
+    float background_opacity = effective_os_window_alpha(w), tab_bar_bg_opacity = background_opacity;
     bool blend = false;
     if (floating_window) {
         // Floating windows are drawn over other windows, so their background
@@ -2725,6 +2729,8 @@ draw_borders(
         blend = background_opacity < 1.f;
     } else if (has_bgimage(w)) {
         background_opacity = OPT(background_tint) * OPT(background_tint_gaps);
+        // The default background of the tab bar cells is drawn as the tint of the background image
+        tab_bar_bg_opacity = OPT(background_tint);
         blend = true;
     }
     bind_program(BORDERS_PROGRAM);
@@ -2738,6 +2744,7 @@ draw_borders(
     write_uint_array_to_ubo(colors_buf, colors, arraysz(colors), &border_colors_array);
     unmap_vao_buffer(shader_globals_vao_idx, BORDER_COLORS_GLOBAL_BUFFER);
     param_1f(program_param(BORDERS_PROGRAM, "background_opacity"), background_opacity);
+    param_1f(program_param(BORDERS_PROGRAM, "tab_bar_bg_opacity"), tab_bar_bg_opacity);
     if (!w->needs_layers) gpu_set_srgb_output(true);
     draw_quad(blend, count);
     if (!w->needs_layers) gpu_set_srgb_output(false);
@@ -2909,12 +2916,43 @@ draw_bg_image(OSWindow *os_window, Tab *tab) {
     unbind_program();
 }
 
+typedef struct {
+    unsigned int dest, src, size;
+} PixelSpan;
+
+// Place a span of size pixels at pos in a screen of screen_size pixels,
+// centering it if pos is negative. The part that does not fit is cropped, from
+// both sides when centered, so that the middle stays visible.
+static PixelSpan
+pixel_span(unsigned int screen_size, unsigned int size, int pos) {
+    PixelSpan ans = {0};
+    if (pos < 0) {
+        ans.size = MIN(size, screen_size);
+        ans.dest = (screen_size - ans.size) / 2;
+        ans.src = (size - ans.size) / 2;
+    } else if ((unsigned int)pos < screen_size) {
+        ans.dest = pos;
+        ans.size = MIN(size, screen_size - pos);
+    }
+    return ans;
+}
+
+// Draw an image at 1:1 scale on whole pixels, otherwise nearest filtering
+// drops or doubles rows and columns. left and top are in pixels, negative to
+// center the image along that axis. Parts that do not fit are cropped.
 static void
-gpu_data_for_centered_image(ImageRenderData *ans, unsigned int screen_width_px, unsigned int screen_height_px, unsigned int width, unsigned int height) {
-    float width_frac = 2 * MIN(1, width / (float)screen_width_px), height_frac = 2 * MIN(1, height / (float)screen_height_px);
-    float hmargin = (2 - width_frac) / 2;
-    float vmargin = (2 - height_frac) / 2;
-    gpu_data_for_image(ans, -1 + hmargin, -1 + vmargin, -1 + hmargin + width_frac, -1 + vmargin + height_frac);
+gpu_data_for_image_at_pixels(
+    ImageRenderData *ans, unsigned int screen_width_px, unsigned int screen_height_px, unsigned int width, unsigned int height, int left, int top) {
+    const PixelSpan x = pixel_span(screen_width_px, width, left), y = pixel_span(screen_height_px, height, top);
+    const float l = -1 + 2.f * x.dest / screen_width_px, t = -1 + 2.f * y.dest / screen_height_px;
+    gpu_data_for_image(ans, l, t, l + 2.f * x.size / screen_width_px, t + 2.f * y.size / screen_height_px);
+    if (width && height)
+        ans->src_rect = (ImageRect){
+            .left = (float)x.src / width,
+            .right = (float)(x.src + x.size) / width,
+            .top = (float)y.src / height,
+            .bottom = (float)(y.src + y.size) / height,
+        };
 }
 
 // Draw an alpha mask directly into the window, after any layers have been
@@ -2942,7 +2980,7 @@ draw_alpha_mask(ImageRenderData *data, color_type fg, color_type bg, float backg
 static void
 draw_centered_alpha_mask(size_t screen_width, size_t screen_height, size_t width, size_t height, uint8_t *canvas, float background_opacity) {
     ImageRenderData *data = load_alpha_mask_texture(width, height, canvas);
-    gpu_data_for_centered_image(data, screen_width, screen_height, width, height);
+    gpu_data_for_image_at_pixels(data, screen_width, screen_height, width, height, -1, -1);
     draw_alpha_mask(data, OPT(foreground), OPT(background), background_opacity);
 }
 
@@ -2999,13 +3037,10 @@ draw_software_rendering_banner(OSWindow *w, monotonic_t now) {
         w->software_rendering_banner.done = true;
         return;
     }
-    const float vw = (float)w->viewport_width, vh = (float)w->viewport_height;
-    if (vw > 0 && vh > 0) {
+    if (w->viewport_width > 0 && w->viewport_height > 0) {
         ImageRenderData *data = load_alpha_mask_texture(banner.width, banner.height, banner.canvas);
-        // In normalized device coordinates, horizontally centered, a little below the top edge
-        const float half_width = MIN(1.f, banner.width / vw);
-        const float top = MIN(1.f, -1.f + 2.f * padding / vh), bottom = MIN(1.f, top + 2.f * banner.height / vh);
-        gpu_data_for_image(data, -half_width, top, half_width, bottom);
+        // Horizontally centered, a little below the top edge
+        gpu_data_for_image_at_pixels(data, w->viewport_width, w->viewport_height, banner.width, banner.height, -1, (int)padding);
         save_viewport(0, 0, w->viewport_width, w->viewport_height);
         // Inverted colors, so that it stands out from the terminal contents
         draw_alpha_mask(data, OPT(background), OPT(foreground), 1.f);

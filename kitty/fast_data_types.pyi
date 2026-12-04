@@ -1019,7 +1019,7 @@ def reorder_tabs(os_window_id: int, *tab_ids: int) -> None: ...
 def set_active_tab(os_window_id: int, a: int) -> None:
     pass
 
-def set_active_window(os_window_id: int, tab_id: int, window_id: int) -> None:
+def set_active_window(os_window_id: int, tab_id: int, window_id: int, title_window_id: int) -> None:
     pass
 
 def ring_bell(os_window_id: int = 0) -> None: ...
@@ -1433,7 +1433,7 @@ class Screen:
 
     def delete_characters(self, num: int) -> None: ...
     def erase_characters(self, num: int) -> None: ...
-    def line_edge_colors(self) -> Tuple[int, int]:
+    def edge_colors(self, vertical: bool = False) -> tuple[int, int, bool, bool]:
         pass
 
     def ime_text_around_cursor(self) -> Tuple[str, str]: ...

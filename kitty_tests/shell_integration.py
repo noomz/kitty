@@ -240,9 +240,30 @@ class ShellIntegration(BaseTest):
             ('a\nb ', True),
             ('\\u\\n(venv) $(echo br)${x:+[$x]}\\$ ', True),
             ('w\\n`echo d`> ', True),
+            ("a\\n$(printf %s ')')> ", True),
+            ("$(printf x)\\n$(printf %s '(')> ", True),
+            ("\\u\\n(Bob's venv)> ", True),
+            ('$(printf x)\\n(Bob\'s "venv)> ', True),
+            ('\\D{%H}\\n\\D{%M}> ', True),
+            ('a\\\\\\nb> ', True),
+            (r'a\nb\nC:\\notes> ', True),
+            ('a\n' r'C:\\notes\\new> ', True),
             ('${x:+\\n}> ', False),
+            (r'${x:+a\nb\\n}> ', False),
+            ('${x:+\\n"{"}> ', False),
             ('$(printf %s "a\\n")> ', False),
+            ('$(printf %s "a\\n(")> ', False),
+            ('$(printf a\\nprintf %s "(")> ', False),
+            ("$(printf a\nprintf %s '(')> ", False),
+            ("$(printf %s 'a\\n(')'text'> ", False),
+            ("$(printf '\\n(')> ", False),
+            ("$(printf '%s\\n(\\' x)> ", False),
+            ('\\D{%H\\n%M}> ', False),
+            ('$(printf %s x\\n\\051> ', False),
+            ('\\u \\\n\\w> ', False),
+            ('a\\\\nb> ', False),
             ('`echo "a\\n"`> ', False),
+            ("`printf a\\nprintf b`$(printf %s '`')> ", False),
             ('$(echo a\\necho b)> ', False),
             ('$(case $x in 1) echo "z\\n";; esac)> ', False),
         )
@@ -265,6 +286,7 @@ class ShellIntegration(BaseTest):
         secondary = '\x1b]133;A;k=s\x07'
         for (ps1, has_secondary), original, modified in zip(cases, outputs[::2], outputs[1::2]):
             self.assertEqual(secondary in modified, has_secondary, repr(ps1))
+            self.assertNotIn(secondary, modified.rpartition('\n')[0], repr(ps1))
             stripped = re.sub('\x1b\\]133;[^\x07]*\x07', '', modified.replace('\x01', '').replace('\x02', ''))
             # the integration replaces a literal newline with \n which bash renders as \r\n
             self.assertEqual(stripped.replace('\r\n', '\n'), original.replace('\r\n', '\n'), repr(ps1))

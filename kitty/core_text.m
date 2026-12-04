@@ -33,6 +33,16 @@ cleanup_cfrelease(void *__p) {
 }
 #define RAII_CoreFoundation(type, name, initializer) __attribute__((cleanup(cleanup_cfrelease))) type name = initializer
 
+// Direct mapped cache of glyph ids, indexed by the low bits of the codepoint, as
+// glyph_id_for_codepoint() is called for every rendered cell and
+// CTFontGetGlyphsForCharacters() is slow. Size must be a power of two.
+#define GLYPH_CACHE_SIZE 256u
+#define GLYPH_CACHE_EMPTY UINT32_MAX
+typedef struct {
+    char_type ch;
+    CGGlyph glyph;
+} GlyphCacheEntry;
+
 typedef struct {
     PyObject_HEAD
 
@@ -42,6 +52,7 @@ typedef struct {
     hb_font_t *hb_font;
     PyObject *family_name, *full_name, *postscript_name, *path, *name_lookup_table;
     FontFeatures font_features;
+    GlyphCacheEntry glyph_cache[GLYPH_CACHE_SIZE];
 } CTFace;
 PyTypeObject CTFace_Type;
 static CTFontRef system_ui_font = nil;
@@ -83,6 +94,7 @@ init_face(CTFace *self, CTFontRef font) {
     if (self->ct_font) CFRelease(self->ct_font);
     self->ct_font = font;
     CFRetain(font);
+    for (size_t i = 0; i < arraysz(self->glyph_cache); i++) self->glyph_cache[i].ch = GLYPH_CACHE_EMPTY;
     self->units_per_em = CTFontGetUnitsPerEm(self->ct_font);
     self->ascent = CTFontGetAscent(self->ct_font);
     self->descent = CTFontGetDescent(self->ct_font);
@@ -567,8 +579,13 @@ create_fallback_face(PyObject *base_face, const ListOfChars *lc, bool bold, bool
 
 unsigned int
 glyph_id_for_codepoint(const PyObject *s, char_type ch) {
-    const CTFace *self = (CTFace *)s;
-    return glyph_id_for_codepoint_ctfont(self->ct_font, ch);
+    CTFace *self = (CTFace *)s;
+    GlyphCacheEntry *e = self->glyph_cache + (ch & (GLYPH_CACHE_SIZE - 1));
+    if (e->ch != ch) {
+        e->glyph = glyph_id_for_codepoint_ctfont(self->ct_font, ch);
+        e->ch = ch;
+    }
+    return e->glyph;
 }
 
 bool

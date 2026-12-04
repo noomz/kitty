@@ -1559,7 +1559,13 @@ monitor, as signalled by the windowing system, which prevents
 :link:`screen tearing <https://en.wikipedia.org/wiki/Screen_tearing>` and
 wasted work. On X11, this requires the X server to support the Present
 extension, without it, kitty falls back to syncing using buffer swaps, which
-block, and redraws at most 100 times a second.
+block, and redraws at most 100 times a second. Note that on X11 with the
+proprietary NVIDIA driver, a :link:`driver bug
+<https://forums.developer.nvidia.com/t/390898>` combined with a :link:`KWin bug
+<https://bugs.kde.org/show_bug.cgi?id=529729>` can make the whole KDE desktop
+very slow while kitty is redrawing. To work around it, either set this option
+to a number, such as :code:`10`, or run KWin with the environment variable
+:code:`KWIN_X11_FORCE_SOFTWARE_VSYNC` set to :code:`1`.
 
 You can additionally specify a minimum interval between frames in milliseconds,
 for example, :code:`monitor 16` will sync to the monitor but never redraw more
@@ -2535,12 +2541,14 @@ use :code:`{sup.index}`. All data available is:
 :code:`secure_input_symbol`
     A key symbol when secure input is enabled on macOS and the tab is the active tab, empty otherwise.
 :code:`tab.active_wd`
-    The working directory of the currently active window in the tab
-    (expensive, requires syscall). Use :code:`tab.active_oldest_wd` to get
+    The working directory of the currently active window in the tab, or of
+    the window whose title is used, when that is a different window, see
+    :ref:`floats` (expensive, requires syscall). Use :code:`tab.active_oldest_wd` to get
     the directory of the oldest foreground process rather than the newest.
 :code:`tab.active_exe`
     The name of the executable running in the foreground of the currently
-    active window in the tab (expensive, requires syscall). Use
+    active window in the tab, or of the window whose title is used, see
+    :code:`tab.active_wd` (expensive, requires syscall). Use
     :code:`tab.active_oldest_exe` for the oldest foreground process.
 :code:`max_title_length`
     The maximum title length available.
@@ -2644,9 +2652,10 @@ opt(
     long_text="""
 Color for the tab bar margin area. Defaults to using the terminal background
 color for margins above and below the tab bar. For side margins the default
-color is chosen to match the background color of the neighboring tab, unless
-the window is translucent, in which case the default background is used as it
-looks better.
+color is chosen to match the neighboring cells of the tab bar. When
+:opt:`tab_bar_margin_width` is zero there are no side margins, and the space
+left over at the ends of the tab bar, when the window size is not a multiple of
+the cell size, always matches the neighboring cells.
 """,
 )
 

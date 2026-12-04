@@ -323,18 +323,29 @@ func (w WheelEvent) String() string {
 	return ans
 }
 
+// PixelDeltas returns the deltas in pixels, using the multiplier from the
+// terminal, if any. ok is false, and the deltas zero, if the event is not in
+// pixel units.
+func (w WheelEvent) PixelDeltas() (dx, dy float64, ok bool) {
+	if w.Unit != WHEEL_UNIT_PIXELS {
+		return 0, 0, false
+	}
+	m := w.Multiplier
+	if m <= 0 {
+		m = 1
+	}
+	return float64(w.DX) * m, float64(w.DY) * m, true
+}
+
 // Converts the deltas to a (fractional) number of lines, using the
 // multiplier from the terminal, if any, otherwise default_lines_per_click for
 // wheels. For pixel deltas cell_height is used.
 func (w WheelEvent) Lines(cell_height int, default_lines_per_click float64) (dx, dy float64) {
 	switch w.Unit {
 	case WHEEL_UNIT_PIXELS:
-		m := 1.0
-		if w.Multiplier > 0 {
-			m = w.Multiplier
-		}
 		if cell_height > 0 {
-			return m * float64(w.DX) / float64(cell_height), m * float64(w.DY) / float64(cell_height)
+			dx, dy, _ = w.PixelDeltas()
+			return dx / float64(cell_height), dy / float64(cell_height)
 		}
 	default:
 		m := default_lines_per_click

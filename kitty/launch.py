@@ -74,9 +74,12 @@ This option was added to kitty in version 0.26.0
 
 dock_launch_types = 'window-dock', 'tab-dock', 'os-window-dock'
 float_launch_types = 'float-window', 'float-tab', 'float-os-window'
+overlay_launch_types = 'overlay', 'overlay-main'
+hold_after_ssh_cwd_values = 'current', 'last_reported', 'oldest'
 launch_types = (
     ('window', 'window-dock', 'float-window', 'tab', 'tab-dock', 'float-tab')
-    + ('os-window-dock', 'float-os-window', 'os-window', 'os-panel', 'overlay', 'overlay-main')
+    + ('os-window-dock', 'float-os-window', 'os-window', 'os-panel')
+    + overlay_launch_types
     + ('background', 'clipboard', 'primary')
 )
 
@@ -935,6 +938,12 @@ def find_existing(boss: Boss, opts: LaunchCLIOptions, rc_from_window: Window | N
     return next(boss.match_windows(q, rc_from_window), None)
 
 
+def tab_containing(window: Window) -> Tab | None:
+    """The tab the window is in, None if it has been closed or detached from its tab"""
+    tab = window.tabref()
+    return tab if tab is not None and window in tab else None
+
+
 def _launch(
     boss: Boss,
     opts: LaunchCLIOptions,
@@ -949,6 +958,8 @@ def _launch(
     restored_scrollback: bytes = b'',
     use_launch_wrapper: bool = True,
     expand_cwd: bool = True,
+    *,
+    overlay_target: Window | None = None,
 ) -> Window | None:
     source_window = boss.active_window_for_cwd
     if opts.source_window:
@@ -1034,7 +1045,7 @@ def _launch(
         else:
             kw['cwd'] = opts.cwd
     if opts.hold_after_ssh:
-        if opts.cwd not in ('current', 'last_reported', 'oldest'):
+        if opts.cwd not in hold_after_ssh_cwd_values:
             raise ValueError('--hold-after-ssh can only be supplied if --cwd=current or similar is also supplied')
         kw['hold_after_ssh'] = True
 
@@ -1104,11 +1115,16 @@ def _launch(
         opts.type = 'window'
     if next_to and opts.type in non_window_launch_types:
         next_to = None
-    base_for_overlay = next_to
-    if target_tab and (not base_for_overlay or base_for_overlay not in target_tab):
-        base_for_overlay = target_tab.active_window
-    if opts.type in ('overlay', 'overlay-main') and base_for_overlay:
-        kw['overlay_for'] = base_for_overlay.id
+    if opts.type in overlay_launch_types:
+        if overlay_target is not None and (overlay_tab := tab_containing(overlay_target)) is not None:
+            base_for_overlay: Window | None = overlay_target
+            target_tab = overlay_tab
+        else:
+            base_for_overlay = next_to
+            if target_tab and (not base_for_overlay or base_for_overlay not in target_tab):
+                base_for_overlay = target_tab.active_window
+        if base_for_overlay:
+            kw['overlay_for'] = base_for_overlay.id
     if opts.type == 'background':
         cmd = kw['cmd']
         if not cmd:
@@ -1249,6 +1265,8 @@ def launch(
     restored_scrollback: bytes = b'',
     use_launch_wrapper: bool = True,
     expand_cwd: bool = True,
+    *,
+    overlay_target: Window | None = None,
 ) -> Window | None:
     if opts.keep_focus and is_modal_launch(opts):
         # A modal window always takes the focus, it keeps it until it is closed
@@ -1272,6 +1290,7 @@ def launch(
             restored_scrollback,
             use_launch_wrapper,
             expand_cwd,
+            overlay_target=overlay_target,
         )
     finally:
         if opts.keep_focus and active:

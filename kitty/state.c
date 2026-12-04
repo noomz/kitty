@@ -423,11 +423,8 @@ set_os_window_title_from_window(Window *w, OSWindow *os_window) {
 void
 update_os_window_title(OSWindow *os_window) {
     if (os_window->num_tabs) {
-        Tab *tab = os_window->tabs + os_window->active_tab;
-        if (tab->num_windows) {
-            Window *w = tab->windows + tab->active_window;
-            set_os_window_title_from_window(w, os_window);
-        }
+        Window *w = title_window_for_tab(os_window->tabs + os_window->active_tab);
+        if (w) set_os_window_title_from_window(w, os_window);
     }
 }
 
@@ -687,8 +684,9 @@ set_active_tab(id_type os_window_id, unsigned int idx) {
 }
 
 static void
-set_active_window(id_type os_window_id, id_type tab_id, id_type window_id) {
+set_active_window(id_type os_window_id, id_type tab_id, id_type window_id, id_type title_window_id) {
     WITH_TAB(os_window_id, tab_id)
+    tab->title_window_id = title_window_id;
     tab->active_window = 0;
     for (unsigned w = 0; w < tab->num_windows; w++) {
         if (tab->windows[w].id == window_id) {
@@ -1953,27 +1951,10 @@ PYWRAP1(update_tab_bar_edge_colors) {
     PA("K|p", &os_window_id, &is_vertical);
     WITH_OS_WINDOW(os_window_id)
     Screen *screen = os_window->tab_bar_render_data.screen;
-    if (screen) {
-        bool left_is_default = true, right_is_default = true;
-        bool ok;
-        if (!is_vertical) {
-            ok = get_line_edge_colors_at_row(
-                screen, screen->cursor->y, &os_window->tab_bar_edge_color.left, &os_window->tab_bar_edge_color.right, &left_is_default, &right_is_default);
-        } else {
-            color_type top_color = 0, bottom_color = 0;
-            bool top_is_default = true, bottom_is_default = true;
-            // For vertical bars we only need the left-edge color of each row (the
-            // right-edge output is unused since tabs span the full row width).
-            ok = get_line_edge_colors_at_row(screen, 0, &top_color, NULL, &top_is_default, NULL) &&
-                 get_line_edge_colors_at_row(screen, screen->lines - 1, &bottom_color, NULL, &bottom_is_default, NULL);
-            if (ok) {
-                os_window->tab_bar_edge_color.left = top_color;
-                os_window->tab_bar_edge_color.right = bottom_color;
-                left_is_default = top_is_default;
-                right_is_default = bottom_is_default;
-            }
-        }
-        if (ok) { return Py_BuildValue("OO", left_is_default ? Py_True : Py_False, right_is_default ? Py_True : Py_False); }
+    bool start_is_default, end_is_default;
+    if (screen && get_screen_edge_colors(
+                      screen, is_vertical, &os_window->tab_bar_edge_color.left, &os_window->tab_bar_edge_color.right, &start_is_default, &end_is_default)) {
+        return Py_BuildValue("OO", start_is_default ? Py_True : Py_False, end_is_default ? Py_True : Py_False);
     }
     END_WITH_OS_WINDOW
     Py_RETURN_NONE;
@@ -2272,7 +2253,7 @@ PYWRAP0(current_os_window) {
 TWO_ID(remove_tab)
 KI(set_active_tab)
 K(mark_os_window_dirty)
-KKK(set_active_window)
+KKKK(set_active_window)
 KII(swap_tabs)
 KKKK(set_redirect_keys_to_overlay)
 

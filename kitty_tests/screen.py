@@ -591,6 +591,43 @@ class TestScreen(BaseTest):
         self.ae(continuations(s), (False, False, False, False, False))
         self.assertFalse(s.line(0).cursor_from(1).bold)
 
+    def test_pending_wrap_on_restore(self):
+        for trip in (b'', b'\x1b7\x1b[3;2H\x1b8', b'\x1b[?1049hALT\x1b[?1049l'):
+            for placement in (b'', b'\x1b[1;6H'):
+                with self.subTest(trip=trip, placement=placement):
+                    s = self.create_screen(cols=6, lines=3)
+                    parse_bytes(s, b'violet' + placement + trip + b'!')
+                    self.ae((str(s.line(0)), str(s.line(1)), s.linebuf.is_continued(1)), ('viole!', '', False) if placement else ('violet', '!', True))
+
+        def resized(text, save, restore, *sizes):
+            s = self.create_screen(cols=6, lines=3)
+            parse_bytes(s, text + save)
+            for size in sizes:
+                s.resize(*size)
+            parse_bytes(s, restore + b'!')
+            return tuple(str(s.line(y)) for y in range(s.lines)), tuple(s.linebuf.is_continued(y) for y in range(s.lines))
+
+        n = False, False, False
+        for name, prefix, save, restore in (
+            ('live', b'', b'', b''),
+            ('alt screen', b'', b'\x1b[?1049h', b'\x1b[?1049l'),
+            ('DECSC', b'', b'\x1b7\x1b[2;1H', b'\x1b8'),
+            ('SCOSC', b'', b'\x1b[s\x1b[2;1H', b'\x1b[u'),
+            ('DECSC in alt screen', b'\x1b[?1049h', b'\x1b7\x1b[2;1H', b'\x1b8'),
+        ):
+            with self.subTest(name):
+                # pending wrap survives a resize that keeps the row full
+                self.ae(resized(prefix + b'violet', save, restore, (3, 7), (3, 6)), (('violet', '!', ''), (False, True, False)))
+                self.ae(resized(prefix + 'viol\u4e2d'.encode(), save, restore, (3, 7), (3, 6)), (('viol\u4e2d', '!', ''), (False, True, False)))
+                self.ae(resized(prefix + b'violet', save, restore, (4, 6)), (('violet', '!', '', ''), (False, True, False, False)))
+                if not prefix:  # the alt screen does not rewrap
+                    self.ae(resized(b'violet', save, restore, (3, 3)), (('vio', 'let', '!'), (False, True, True)))
+                    self.ae(resized(b'abc\x1b[1;6H', save, restore, (3, 3)), (('ab!', '', ''), n))
+                # a cursor that was not waiting to wrap is unaffected
+                self.ae(resized(prefix + b'violet\x1b[1;6H', save, restore, (3, 7), (3, 6)), (('viole!', '', ''), n))
+                self.ae(resized(prefix + b'ab\x1b[1;6H', save, restore, (3, 3)), (('ab!', '', ''), n))
+                self.ae(resized(prefix + b'\x1b[?7lviolet', save, restore, (3, 7), (3, 6)), (('viole!', '', ''), n))
+
     def test_cursor_movement(self):
         s = self.create_screen()
         s.draw('12345' * 5)
@@ -831,6 +868,21 @@ class TestScreen(BaseTest):
         s.resize(5, s.columns)
         self.assertEqual(s.cursor.x, 0)
 
+        # rewrapped lines after the cursor push lines into the scrollback,
+        # the cursor and the saved cursor must stay on their line
+        s = self.create_screen(cols=10, lines=5)
+        draw('a' * 9), draw('b' * 9), draw('prompt'), draw('c' * 9)
+        draw('footer', end_line=False)
+        s.cursor_position(3, 3)
+        parse_bytes(s, b'\x1b7')
+        s.resize(s.lines, s.columns - 2)
+        self.ae(str(s.line(s.cursor.y)), 'prompt')
+        self.ae(s.cursor.x, 2)
+        s.cursor_position(5, 1)
+        parse_bytes(s, b'\x1b8')
+        self.ae(str(s.line(s.cursor.y)), 'prompt')
+        self.ae(s.cursor.x, 2)
+
     def test_scrollback_fill_after_resize(self):
         def prepare_screen(content=()):
             ans = self.create_screen(options={'scrollback_fill_enlarged_window': True})
@@ -889,6 +941,19 @@ class TestScreen(BaseTest):
         assert_lines('xxxxx', 'xxxxx', 'xxxxx', 'abcde', '>')
         s.resize(s.lines + 2, s.columns)
         assert_lines('xxxxx', 'xxxxx', 'xxxxx', 'xxxxx', 'xxxxx', 'abcde', '>')
+
+        # Rewrap can leave text below the cursor in rows that a refill would discard.
+        for size, text, visible, history, cursor_y in (
+            ((2, 2), b'A\r\nK12', ('K1', '2'), ('A',), 0),
+            ((4, 2), b'Q\r\nR\r\nS\r\nA\r\nK12', ('S', 'A', 'K1', '2'), ('Q', 'R'), 2),
+        ):
+            with self.subTest(size=size):
+                s = self.create_screen(cols=4, lines=2, options={'scrollback_fill_enlarged_window': True})
+                parse_bytes(s, text + b'\x1b[2;1H')
+                s.resize(*size)
+                assert_lines(*visible)
+                self.ae(tuple(str(s.historybuf.line(i)) for i in reversed(range(s.historybuf.count))), history)
+                self.ae((s.cursor.x, s.cursor.y), (0, cursor_y))
 
     def test_height_resize_reuses_history(self):
         import random
