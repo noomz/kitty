@@ -30,6 +30,7 @@ COLOR_IS_SPECIAL: int
 COLOR_NOT_SET: int
 COLOR_IS_RGB: int
 COLOR_IS_INDEX: int
+GLFW_DRAG_OPERATION_NONE: int
 GLFW_DRAG_OPERATION_MOVE: int
 GLFW_DRAG_OPERATION_COPY: int
 GLFW_DRAG_OPERATION_GENERIC: int
@@ -548,6 +549,9 @@ def remove_timer(timer_id: int) -> None:
     pass
 
 def monitor_pid(pid: int) -> None:
+    pass
+
+def report_reaped_pids() -> None:
     pass
 
 def is_render_in_progress() -> bool:

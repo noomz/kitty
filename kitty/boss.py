@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from functools import partial
 from gettext import gettext as _
 from gettext import ngettext
 from itertools import chain
+from time import monotonic as time_monotonic
 from time import sleep
 from typing import (
     TYPE_CHECKING,
@@ -125,6 +127,7 @@ from .fast_data_types import (
     os_window_focus_counters,
     os_window_font_size,
     redirect_mouse_handling,
+    report_reaped_pids,
     request_callback_with_thumbnail,
     ring_bell,
     run_with_activation_token,
@@ -395,6 +398,72 @@ class DumpCommands:  # {{{
 # }}}
 
 
+class FirstWindowExitCode:
+    """
+    Tracks the exit code of the program in the first window, for
+    kitty --exit-code-from-first-window
+    """
+
+    def __init__(self) -> None:
+        self.pid = 0
+        self.exit_code: int | None = None
+
+    def monitor(self, pid: int, boss: 'Boss') -> None:
+        # Must be called before the child is marked as ready, as it cannot
+        # exit before that, so it cannot be reaped before it is monitored
+        self.pid = pid
+        boss.monitor_pid(pid, self.on_child_death)
+
+    def on_child_death(self, wait_status: int, err: Exception | None) -> None:
+        if err is None:
+            self.exit_code = exit_code_of_wait_status(wait_status)
+
+    def wait_for_exit(self, timeout: float = 5) -> int:
+        """
+        Return the exit code, waiting for the program to exit if necessary.
+        Must be called after the I/O thread has stopped and the reaped pids
+        have been reported, in Boss.destroy(), as otherwise it could reap the
+        program first. Called after the GUI is shut down, so that kitty does
+        not appear hung while waiting.
+        """
+        if self.exit_code is not None:
+            return self.exit_code
+        if not self.pid:
+            log_error('No program was started in the first window, cannot report its exit code')
+            return 1
+        hangup_sent = False
+        deadline = time_monotonic() + timeout
+        while True:
+            try:
+                pid, wait_status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                log_error(f'The exit code of the program in the first window (pid: {self.pid}) is not available')
+                return 1
+            if pid:
+                return exit_code_of_wait_status(wait_status)
+            if not hangup_sent:
+                # The program is still running. The I/O thread hangs up the
+                # programs in all windows when it stops, but the first window
+                # might have been closed earlier, so hang it up again
+                hangup_sent = True
+                try:
+                    os.killpg(os.getpgid(self.pid), signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
+                except OSError as e:
+                    log_error(f'Failed to send SIGHUP to the program in the first window (pid: {self.pid}) with error: {e}')
+            if time_monotonic() > deadline:
+                log_error(f'The program in the first window (pid: {self.pid}) did not exit, cannot report its exit code')
+                return 1
+            sleep(0.01)
+
+
+def exit_code_of_wait_status(wait_status: int) -> int:
+    # 128 + the signal number for programs killed by a signal, as in the shell
+    code = os.waitstatus_to_exitcode(wait_status)
+    return 128 - code if code < 0 else code
+
+
 class VisualSelect:
     def __init__(
         self,
@@ -524,6 +593,7 @@ class Boss:
             listen_fd,
         )
         self.args: CLIOptions = args
+        self.first_window_exit_code = FirstWindowExitCode() if args.exit_code_from_first_window else None
         self.mouse_handler: Callable[[WindowSystemMouseEvent], None] | None = None
         set_boss(self)
         self.mappings: Mappings = Mappings(global_shortcuts, self.refresh_active_tab_bar)
@@ -861,6 +931,8 @@ class Boss:
         assert window.child.pid is not None and window.child.child_fd is not None
         self.child_monitor.add_child(window.id, window.child.pid, window.child.child_fd, window.screen)
         self.window_id_map[window.id] = window
+        if (fw := self.first_window_exit_code) is not None and not fw.pid:
+            fw.monitor(window.child.pid, self)
 
     def _handle_remote_command(self, cmd: memoryview, window: Window | None = None, peer_id: int = 0) -> RCResponse:
         from .remote_control import is_cmd_allowed, parse_cmd, remote_control_allowed
@@ -2846,6 +2918,7 @@ class Boss:
         default_data: dict[str, Any] | None = None,
         cwd: str = '',
         floating: FloatSpec | None = None,  # show the kitten in a popup floating over window rather than an overlay
+        float_over_tab: bool = False,  # make the popup float over the tab of window rather than window
     ) -> Any:
         from kittens.runner import CLIOnlyKitten, KittenMetadata, create_kitten_handler, resolved_kitten
 
@@ -2937,7 +3010,7 @@ class Boss:
                     initial_data = p.encode() + b'\n'
                 remote = self.add_fd_based_remote_control(remote_control_passwords, initial_data)
                 remote_control_fd = remote.fileno()
-            dock_owner, os_window_dock = tab.windows.popup_target_for(w) if floating is not None else (None, False)
+            dock_owner, os_window_dock = tab.windows.popup_target_for(w, float_over_tab) if floating is not None else (None, False)
             try:
                 overlay_window = tab.new_special_window(
                     SpecialWindow(
@@ -2987,9 +3060,37 @@ class Boss:
 
     _run_kitten = run_kitten_with_metadata
 
-    @ac('misc', 'Run the specified kitten. See :doc:`/kittens/custom` for details')
-    def kitten(self, kitten: str, *kargs: str) -> None:
-        self.run_kitten_with_metadata(kitten, kargs, window=self.window_for_dispatch)
+    @ac(
+        'misc',
+        """
+        Run the specified kitten. See :doc:`/kittens/custom` for details
+
+        The kitten is shown in an overlay window covering the current window. To show
+        it in a modal popup floating over the current window instead, use
+        :code:`--float-spec` options before the name of the kitten. They take the same
+        settings as :option:`launch --float-spec`, an empty value gives a
+        popup with the default placement and appearance. For example::
+
+            map f1 kitten --float-spec "" unicode_input
+            map f2 kitten --float-spec "size=60%x60% anchor=right" themes
+
+        Kittens that work with the contents of the current window, such as
+        :doc:`/kittens/hints`, should not be run in popups, as the popup does not
+        show the window's contents where they are on screen.
+        """,
+    )
+    def kitten(self, *args: str) -> None:
+        from .popups import parse_kitten_popup_args, popup_for_kitten
+
+        try:
+            specs, rest = parse_kitten_popup_args(args)
+            if not rest:
+                raise ValueError('No kitten specified')
+            floating = None if specs is None else popup_for_kitten(*specs)
+        except ValueError as e:
+            self.show_error(_('Invalid kitten arguments'), str(e))
+            return
+        self.run_kitten_with_metadata(rest[0], rest[1:], window=self.window_for_dispatch, floating=floating)
 
     def run_kitten(self, kitten: str, *args: str) -> None:
         self.run_kitten_with_metadata(kitten, args)
@@ -3014,14 +3115,35 @@ class Boss:
     @ac(
         'misc',
         """
-        Browse and trigger keyboard shortcuts and actions in a searchable overlay (:doc:`/kittens/command-palette`)
+        Browse and trigger keyboard shortcuts and actions in a searchable popup (:doc:`/kittens/command-palette`)
+
+        The popup floats over the current tab. Its placement and appearance can be
+        changed with :code:`--float-spec` options, which take the same settings as
+        :option:`launch --float-spec`, for example::
+
+            map f1 command_palette --float-spec "size=60%x60% anchor=top offset=0,2"
+
+        Use :code:`--overlay` to show it in an overlay window covering the
+        current window instead::
+
+            map f1 command_palette --overlay
         """,
     )
-    def command_palette(self) -> None:
+    def command_palette(self, *args: str) -> None:
         from kittens.command_palette.main import collect_keys_data
 
+        from .popups import parse_kitten_popup_args, popup_for_kitten
+
+        try:
+            specs, rest = parse_kitten_popup_args(args)
+            if rest and rest != ['--overlay']:
+                raise ValueError(f'Unknown arguments: {" ".join(rest)}')
+            floating = None if rest else popup_for_kitten(*(specs or ()))
+        except ValueError as e:
+            self.show_error(_('Invalid command_palette arguments'), str(e))
+            return
         data = collect_keys_data(get_options())
-        self.run_kitten_with_metadata('command-palette', input_data=json.dumps(data), window=self.window_for_dispatch)
+        self.run_kitten_with_metadata('command-palette', input_data=json.dumps(data), window=self.window_for_dispatch, floating=floating, float_over_tab=True)
 
     @ac(
         'tab',
@@ -3367,6 +3489,10 @@ class Boss:
     def destroy(self) -> None:
         self.shutting_down = True
         self.child_monitor.shutdown_monitor()
+        if self.first_window_exit_code is not None:
+            # Report the pids reaped by the I/O thread after the last tick of
+            # the main loop, see FirstWindowExitCode.wait_for_exit()
+            report_reaped_pids()
         self.set_update_check_process()
         self.update_check_process = None
         del self.child_monitor
@@ -4646,9 +4772,11 @@ class Boss:
         them are shown, but none has the focus, the last shown one is focused. Otherwise,
         they are all shown and the last one is focused. See :ref:`floats`. For example::
 
-            # A scratch pad, created hidden, that is shown and hidden with F12
+            # Show or hide floating windows with the user variable scratch
             map f12 toggle_floating_window var:scratch
-            launch --type=float-os-window --float-spec "size=80%x80% hidden=yes" --var scratch
+
+        See :ref:`floats` for how to use the same key to also create a scratch pad
+        the first time it is pressed.
         """,
     )
     def toggle_floating_window(self, match_expression: str = '') -> None:

@@ -146,7 +146,9 @@ Detailed list of changes
   overlay windows that cover it. Floating windows created with
   :code:`modal=yes` in :option:`launch --float-spec` are modal in the same
   way. The :ac:`close_window` action can be used to close modal windows,
-  including kitty's own popups
+  including kitty's own popups. The :ac:`command_palette` is now shown in a
+  popup floating over the tab and the :ac:`kitten` action can show kittens in
+  popups with :code:`--float-spec`
 
 - Support for **bidirectional text** (Arabic, Hebrew, etc.), with correct
   shaping, cursor movement, IME and selection on right-to-left text, see
@@ -218,6 +220,11 @@ Detailed list of changes
 - A new option :opt:`ime_preedit_style` to control how the pre-edit text of
   input methods and dictation is styled (:iss:`10739`)
 
+- A new :option:`kitty --exit-code-from-first-window` flag to have kitty exit
+  with the exit code of the program running in its first window. The choose-app
+  kitten uses it to report the exit status of programs run in kitty, with
+  :option:`--wait-exit-code <kitty +kitten choose_app --wait-exit-code>`
+
 - Remote control: Automatically remove stale sockets left behind by a killed
   kitty when using :option:`kitty --listen-on`
 
@@ -272,6 +279,20 @@ Detailed list of changes
 - :doc:`dnd kitten </kittens/dnd>`: Preserve an existing destination file when
   replacing it with a dropped directory fails (:pull:`10963`)
 
+- :doc:`DnD protocol </dnd-protocol>`: Report the action the drop target
+  actually performed when a drag finishes, so that programs only delete moved
+  data once the target confirms the move. The :doc:`dnd kitten </kittens/dnd>`
+  now uses this, instead of the action negotiated during the drag, to decide
+  whether to remove moved files (:iss:`11023`)
+
+- Wayland: Fix programs that dragged data into kitty never being told the
+  drop was successful
+
+- X11: Fix programs that dragged data into kitty always being told it would be
+  copied, even when it would be moved, and being told the drop succeeded when
+  it failed or was rejected. Also tell programs that data dragged from kitty
+  can be moved
+
 - :ac:`save_as_session`: Fix the working directory of a program running in the
   shell being saved instead of that of the shell, so the restored shell started
   in the wrong directory (:iss:`10964`)
@@ -302,6 +323,10 @@ Detailed list of changes
 - Fix the strips left at the ends of the tab bar when the window size is not a
   multiple of the cell size being drawn in :opt:`tab_bar_margin_color` even
   when :opt:`tab_bar_margin_width` is zero (:iss:`10977`)
+
+- Graphics protocol: Fix images displayed using Unicode placeholders vanishing
+  briefly when a synchronized update starts just after a virtual placement is
+  created (:iss:`11003`)
 
 - Fix the strips at the ends of the tab bar next to its empty part being drawn
   in the terminal background color instead of :opt:`tab_bar_background`, and
@@ -340,6 +365,42 @@ Detailed list of changes
 - terminfo: Add the non-standard :code:`XT` boolean capability, indicating
   support for xterm sequences such as OSC titles and mouse tracking, as used
   by GNU screen and tmux
+
+- :doc:`Custom shaders </custom-shaders>`: Compile shaders much faster by using
+  the shader-slang compiler library via a new :file:`kitty-slangc` helper
+  program that is started once for many compilations, instead of running
+  :file:`slangc` for every compilation. Building kitty now needs the
+  shader-slang development files and a C++ compiler
+
+- Bash integration: Fix the shell started by :ref:`clone-in-kitty
+  <clone_shell>` hanging forever when ``PATH`` contains a directory with a
+  space in its name (:pull:`11004`)
+
+- macOS: Fix the working directory of a different process sometimes being used
+  for new windows when the working directory of the foreground process cannot
+  be read, for example because it is running as another user (:pull:`11005`)
+
+- Fix ``kitten @ set-colors`` and other kittens crashing when parsing an
+  ``rgb:`` color whose components have different numbers of digits, such as
+  ``rgb:12/3/4`` (:pull:`11006`)
+
+- Mouse :code:`release` mappings now also work for buttons whose press starts
+  a selection, running after the selection ends. This can be used to open
+  links and move the cursor at the shell prompt without the delay of
+  :opt:`click_interval`, see :ref:`mouse_map <conf-kitty-mouse.mousemap>` (:pull:`11007`)
+
+- ssh kitten: Split the destination into user and host at the last ``@``, like
+  ssh does, so that :file:`ssh.conf` settings apply to destinations whose user
+  name contains an ``@``, such as ``me@example.com@myhost`` (:pull:`11018`)
+
+- Linux: Fix emoji from COLRv0 fonts whose base glyphs are empty, such as
+  Twemoji Mozilla, being drawn too low and cut off, and the tops and bottoms
+  of emoji that extend beyond the font's ascent, such as those of Segoe UI
+  Emoji, being cut off (:iss:`11021`)
+
+- URL detection: Fix short URLs followed by a space or other character that is
+  not part of them, not being detected under the mouse at some characters of
+  their prefix, such as the ``p`` of ``http://ab.de``
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

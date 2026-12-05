@@ -315,272 +315,86 @@ class TestDataTypes(BaseTest):
         self.assertIsNone(to_color('rgb:'))
         self.assertIsNone(to_color('rgb:a/b'))
 
-    def test_linebuf(self):
-        old = filled_line_buf(2, 3, filled_cursor())
-        new = LineBuf(1, 3)
-        new.copy_old(old)
-        self.ae(new.line(0), old.line(1))
-        new.clear()
-        self.ae(str(new.line(0)), '')
-        old.set_attribute('reverse', False)
-        for y in range(old.ynum):
-            for x in range(old.xnum):
-                l0 = old.line(y)
-                c = l0.cursor_from(x)
-                self.assertFalse(c.reverse)
-                self.assertTrue(c.bold)
-        self.assertFalse(old.is_continued(0))
-        old.set_continued(1, True)
-        self.assertTrue(old.is_continued(1))
-        self.assertFalse(old.is_continued(0))
-
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb2 = LineBuf(5, 5)
-        lb2.copy_old(lb)
-        lb.index(0, 4)
-        for i in range(0, 4):
-            self.ae(lb.line(i), lb2.line(i + 1))
-        self.ae(lb.line(4), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.index(1, 3)
-        self.ae(lb.line(0), lb2.line(0))
-        self.ae(lb.line(1), lb2.line(2))
-        self.ae(lb.line(2), lb2.line(3))
-        self.ae(lb.line(3), lb2.line(1))
-        self.ae(lb.line(4), lb2.line(4))
-        self.ae(lb.create_line_copy(1), lb2.line(2))
-        l2 = lb.create_line_copy(2)
-        lb.copy_line_to(1, l2)
-        self.ae(l2, lb2.line(2))
-        with self.assertRaises(IndexError):
-            lb.copy_line_to(lb.ynum, l2)
-        lb.clear_line(0)
-        self.ae(lb.line(0), LineBuf(1, lb.xnum).create_line_copy(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.reverse_index(0, 4)
-        self.ae(lb.line(0), lb2.line(4))
-        for i in range(1, 5):
-            self.ae(lb.line(i), lb2.line(i - 1))
-
-        lb = filled_line_buf(5, 5, filled_cursor())
-        clb = filled_line_buf(5, 5, filled_cursor())
-        lb2 = LineBuf(1, 5)
-        lb.insert_lines(2, 1, lb.ynum - 1)
-        self.ae(lb.line(0), clb.line(0))
-        self.ae(lb.line(3), clb.line(1))
-        self.ae(lb.line(4), clb.line(2))
-        self.ae(lb.line(1), lb2.line(0))
-        self.ae(lb.line(2), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.insert_lines(10, 0, lb.ynum - 1)
-        for i in range(lb.ynum):
-            self.ae(lb.line(i), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.insert_lines(10, 1, lb.ynum - 1)
-        self.ae(lb.line(0), clb.line(0))
-        for i in range(1, lb.ynum):
-            self.ae(lb.line(i), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.insert_lines(1, 1, 3)
-        self.ae(lb.line(0), clb.line(0))
-        self.ae(lb.line(1), lb2.line(0))
-        self.ae(lb.line(2), clb.line(1))
-        self.ae(lb.line(3), clb.line(2))
-        self.ae(lb.line(4), clb.line(4))
-
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.delete_lines(2, 1, lb.ynum - 1)
-        self.ae(lb.line(0), clb.line(0))
-        self.ae(lb.line(1), clb.line(3))
-        self.ae(lb.line(2), clb.line(4))
-        self.ae(lb.line(3), lb2.line(0))
-        self.ae(lb.line(4), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.delete_lines(10, 0, lb.ynum - 1)
-        for i in range(lb.ynum):
-            self.ae(lb.line(i), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.delete_lines(10, 1, lb.ynum - 1)
-        self.ae(lb.line(0), clb.line(0))
-        for i in range(1, lb.ynum):
-            self.ae(lb.line(i), lb2.line(0))
-        lb = filled_line_buf(5, 5, filled_cursor())
-        lb.delete_lines(1, 1, 3)
-        self.ae(lb.line(0), clb.line(0))
-        self.ae(lb.line(1), clb.line(2))
-        self.ae(lb.line(2), clb.line(3))
-        self.ae(lb.line(3), lb2.line(0))
-        self.ae(lb.line(4), clb.line(4))
-
-        lb = filled_line_buf(5, 5, filled_cursor())
-        l0 = lb.line(0)
-        l0.add_combining_char(1, '\u0300')
-        l0.clear_text(1, 2)
-        self.ae(str(l0), '0  00')
-        self.assertEqualAttributes(l0.cursor_from(1), l0.cursor_from(0))
-
-        lb = filled_line_buf(10, 10, filled_cursor())
-        lb.clear()
-        lb2 = LineBuf(lb.ynum, lb.ynum)
-        for i in range(lb.ynum):
-            self.ae(lb.line(i), lb2.line(i))
+    def test_shared_data(self):
+        self.run_shared_tests('linebuf_tests.json')
 
     def test_line(self):
+        # The rest of this test is in linebuf_tests.json, these are of the Python API
         lb = LineBuf(2, 3)
-        for y in range(lb.ynum):
-            line = lb.line(y)
-            self.ae(str(line), '')
-            for x in range(lb.xnum):
-                self.ae(line[x], '\0')
         with self.assertRaises(IndexError):
             lb.line(lb.ynum)
         with self.assertRaises(IndexError):
             lb.line(0)[lb.xnum]
-        l0 = lb.line(0)
-        l0.set_text(' ', 0, len(' '), C())
-        l0.add_combining_char(0, '\u0300')
-        self.ae(l0[0], ' \u0300')
-        l0.add_combining_char(0, '\U000e0100')
-        self.ae(l0[0], ' \u0300\U000e0100')
-        l0.add_combining_char(0, '\u0302')
-        self.ae(l0[0], ' \u0300\U000e0100\u0302')
-        l0.add_combining_char(0, '\u0301')
-        self.ae(l0[0], ' \u0300\U000e0100\u0302\u0301')
-        self.ae(l0[1], '\0')
-        self.ae(str(l0), ' \u0300\U000e0100\u0302\u0301')
-        t = 'Testing with simple text'
-        lb = LineBuf(2, len(t))
-        l0 = lb.line(0)
-        l0.set_text(t, 0, len(t), C())
-        self.ae(str(l0), t)
-        l0.set_text('a', 0, 1, C())
-        self.assertEqual(str(l0), 'a' + t[1:])
+        lb = filled_line_buf(5, 5, filled_cursor())
+        with self.assertRaises(IndexError):
+            lb.copy_line_to(lb.ynum, lb.create_line_copy(0))
+
+    def test_linebuf(self):
+        # Methods of the Python API of LineBuf, that the Screen does not use
+        lb = filled_line_buf(5, 5, filled_cursor())
+        copy = lb.create_line_copy(2)
+        self.ae(copy, lb.line(2))
+        lb.copy_line_to(1, copy)
+        self.ae(str(copy), '11111')
+        self.ae(copy, lb.line(1))
+        lb.clear_line(0)
+        self.ae(lb.line(0), LineBuf(1, lb.xnum).create_line_copy(0))
+        self.ae(str(lb.line(1)), '11111')
+
+        lb.set_attribute('reverse', False)
+        for y in range(lb.ynum):
+            for x in range(lb.xnum):
+                c = lb.line(y).cursor_from(x)
+                self.assertFalse(c.reverse)
+                self.ae(c.bold, y > 0)
+        with self.assertRaises(KeyError):
+            lb.set_attribute('nonexistent', 1)
+
+        self.assertFalse(lb.is_continued(1))
+        lb.set_continued(1, True)
+        self.assertTrue(lb.is_continued(1))
+        self.assertFalse(lb.is_continued(0))
+        self.assertFalse(lb.is_continued(2))
+        lb.set_continued(1, False)
+        self.assertFalse(lb.is_continued(1))
+
+        # copy_old copies the lines at the bottom
+        new = LineBuf(2, 5)
+        new.copy_old(lb)
+        self.ae(new.line(0), lb.line(3))
+        self.ae(new.line(1), lb.line(4))
+        with self.assertRaises(ValueError):
+            LineBuf(2, 4).copy_old(lb)
+
+        lb.clear()
+        empty = LineBuf(1, lb.xnum).create_line_copy(0)
+        for y in range(lb.ynum):
+            self.ae(lb.line(y), empty)
+
+    def test_linebuf_rewrap(self):
+        # The rewrap of the lines is tested through the Screen, this is of the
+        # cursor y and dirty lines of the rewrapped line buffer
+        lb = filled_line_buf(5, 5)
+        lb2, _, cy = lb.rewrap(8, 5)
+        self.ae(cy, 5)
+        lb2, _, cy = lb.rewrap(3, 5)
+        self.ae(cy, 3)
+        self.ae([str(lb2.line(y)) for y in range(lb2.ynum)], ['22222', '33333', '44444'])
+        self.assertFalse(lb.dirty_lines())
+        self.ae(lb2.dirty_lines(), list(range(lb2.ynum)))
 
         c = C(3, 5)
         c.bold = c.italic = c.reverse = c.strikethrough = c.dim = True
         c.fg = c.bg = c.decoration_fg = 0x0101
         self.ae(c, c)
-        c2, c3 = c.copy(), c.copy()
+        c2 = c.copy()
         self.ae(repr(c), repr(c2))
         self.ae(c, c2)
         c2.bold = False
         self.assertNotEqual(c, c2)
-        l0.set_text(t, 0, len(t), C())
-        l0.apply_cursor(c2, 3)
-        self.assertEqualAttributes(c2, l0.cursor_from(3))
-        l0.apply_cursor(c2, 0, len(l0))
-        for i in range(len(l0)):
-            self.assertEqualAttributes(c2, l0.cursor_from(i))
-        l0.apply_cursor(c3, 0)
-        self.assertEqualAttributes(c3, l0.cursor_from(0))
-        l0.copy_char(0, l0, 1)
-        self.assertEqualAttributes(c3, l0.cursor_from(1))
-
-        t = '0123456789'
-        lb = LineBuf(1, len(t))
-        l3 = lb.line(0)
-        l3.set_text(t, 0, len(t), C())
-        self.ae(t, str(l3))
-
-        l3.set_text(t, 0, len(t), C())
-        q = C()
-        q.bold = q.italic = q.reverse = q.strikethrough = c.dim = True
-        q.decoration = 2
-        c = C()
-        c.x = 3
-        l3.set_text('axyb', 1, 2, c)
-        self.ae(str(l3), '012xy56789')
-        l3.set_char(0, 'x', 1, q)
-        self.assertEqualAttributes(l3.cursor_from(0), q)
-
-    def test_url_at(self):
-        self.set_options()
-
-        def create(t):
-            lb = create.lb = LineBuf(1, len(t))
-            lf = lb.line(0)
-            lf.set_text(t, 0, len(t), C())
-            return lf
-
-        l0 = create('file:///etc/test')
-        self.ae(l0.url_start_at(0), 0)
-
-        for trail in '.,\\}]>':
-            lx = create('http://xyz.com' + trail)
-            self.ae(lx.url_end_at(0), len(lx) - 2)
-        for trail in ')':
-            turl = 'http://xyz.com' + trail
-            lx = create(turl)
-            self.ae(len(lx) - 1, lx.url_end_at(0), repr(turl))
-        l0 = create('ftp://abc/')
-        self.ae(l0.url_end_at(0), len(l0) - 1)
-        l2 = create('http://-abcd] ')
-        self.ae(l2.url_end_at(0), len(l2) - 3)
-        l3 = create('http://ab.de           ')
-        self.ae(l3.url_start_at(4), 0)
-        self.ae(l3.url_start_at(5), 0)
-
-        def lspace_test(n, scheme='http'):
-            lf = create(' ' * n + scheme + '://acme.com')
-            for i in range(0, n):
-                self.ae(lf.url_start_at(i), len(lf))
-            for i in range(n, len(lf)):
-                self.ae(lf.url_start_at(i), n)
-
-        for i in range(7):
-            for scheme in 'http https ftp file'.split():
-                lspace_test(i, scheme)
-        l3 = create('b https://testing.me a')
-        for s in (0, 1, len(l3) - 1, len(l3) - 2):
-            self.ae(l3.url_start_at(s), len(l3), 'failed with start at: %d' % s)
-        for s in range(2, len(l3) - 2):
-            self.ae(l3.url_start_at(s), 2, 'failed with start at: %d (%s)' % (s, str(l3)[s:]))
-
-        def no_url(t):
-            lf = create(t)
-            for s in range(len(lf)):
-                self.ae(lf.url_start_at(s), len(lf))
-
-        no_url('https:// testing.me a')
-        no_url('h ttp://acme.com')
-        no_url('http: //acme.com')
-        no_url('http:/ /acme.com')
-
-        l4 = create(' xxxxxtekljhgdkjgd')
-        self.ae(l4.url_end_at(0), 0)
-
-        for trail in '/-&':
-            l4 = create('http://a.b?q=1' + trail)
-            self.ae(l4.url_end_at(1), len(l4) - 1)
-
-        l4 = create('http://a.b.')
-        self.ae(l4.url_end_at(0), len(l4) - 2)
-        self.ae(l4.url_end_at(0, 0, True), len(l4) - 1)
 
     def rewrap(self, lb, lines, columns):
         return lb.rewrap(lines, columns)
-
-    def test_rewrap_simple(self):
-        "Same width buffers"
-        lb = filled_line_buf(5, 5)
-        lb2 = LineBuf(lb.ynum, lb.xnum)
-        lb2 = self.rewrap(lb, lb.ynum, lb.xnum)[0]
-        for i in range(lb.ynum):
-            self.ae(lb2.line(i), lb.line(i))
-        lb2, _, cy = self.rewrap(lb, 8, 5)
-        self.ae(cy, 5)
-        for i in range(lb.ynum):
-            self.ae(lb2.line(i), lb.line(i), i)
-        empty = LineBuf(1, lb2.xnum)
-        for i in range(lb.ynum, lb2.ynum):
-            self.ae(str(lb2.line(i)), str(empty.line(0)))
-        lb2 = LineBuf(3, 5)
-        lb2, _, cy = self.rewrap(lb, 3, 5)
-        self.ae(cy, 3)
-        for i in range(lb2.ynum):
-            self.ae(lb2.line(i), lb.line(i + 2))
-        self.assertFalse(lb.dirty_lines())
-        self.ae(lb2.dirty_lines(), list(range(lb2.ynum)))
 
     def line_comparison(self, buf, *lines):
         for i, l0 in enumerate(lines):
@@ -964,28 +778,10 @@ class TestDataTypes(BaseTest):
             self.assertEqual(p.wait(timeout=30), 0)
             p.stdout.close()
 
-    def test_historybuf_continued_after_wraparound(self):
-        s = self.create_screen(cols=5, lines=2, scrollback=4)
-        for i in range(7):
-            s.draw(str(i) * 7)
-            s.carriage_return(), s.linefeed()
-        hb = s.historybuf
-        self.ae([hb.is_continued(y) for y in range(hb.count)], [True, False, True, False])
-
     def test_historybuf(self):
+        # The rest of this test is in linebuf_tests.json, this is of a history buffer
+        # larger than the segments it is allocated in
         lb = filled_line_buf()
-        hb = HistoryBuf(5, 5)
-        hb.push(lb.line(1))
-        hb.push(lb.line(2))
-        self.ae(hb.count, 2)
-        self.ae(hb.line(0), lb.line(2))
-        self.ae(hb.line(1), lb.line(1))
-        hb = filled_history_buf()
-        self.ae(str(hb.line(0)), '4' * hb.xnum)
-        self.ae(str(hb.line(4)), '0' * hb.xnum)
-        hb.push(lb.line(2))
-        self.ae(str(hb.line(0)), '2' * hb.xnum)
-        self.ae(str(hb.line(4)), '1' * hb.xnum)
         hb = large_hb = HistoryBuf(3000, 5)
         c = filled_cursor()
         for i in range(3000):
@@ -996,32 +792,6 @@ class TestDataTypes(BaseTest):
         for i in range(3000):
             self.ae(str(hb.line(i)).rstrip(), str(3000 - 1 - i))
 
-        # rewrap
-        def as_ansi(hb):
-            lines = []
-            hb.as_ansi(lines.append)
-            return ''.join(lines)
-
-        hb = filled_history_buf(5, 5)
-        for i in range(hb.ynum):
-            hb.line(i).set_wrapped_flag(True)
-        before = as_ansi(hb)
-        hb2 = hb.rewrap(10)
-        self.ae(before, as_ansi(hb2).rstrip())
-
-        hb = filled_history_buf(5, 5)
-        hb2 = hb.rewrap(hb.xnum)
-        self.ae((hb.count, hb2.count), (hb.ynum, hb.ynum))
-        for i in range(hb.ynum):
-            self.ae(hb2.line(i), hb.line(i))
-        hb = filled_history_buf(5, 5)
-        hb2 = hb.rewrap(hb.xnum * 2)
-        hb3 = HistoryBuf(hb.ynum, hb.xnum)
-        hb3 = hb2.rewrap(hb.xnum)
-        for i in range(hb.ynum):
-            self.ae(hb.line(i), hb3.line(i))
-
-        hb2 = HistoryBuf(hb.ynum, hb.xnum)
         hb2 = large_hb.rewrap(hb.xnum)
         hb2.rewrap(large_hb.xnum)
 
@@ -1237,13 +1007,7 @@ class TestDataTypes(BaseTest):
                 if ct:
                     actual.append(ct)
             self.ae(expected, list(adapt_cell_text(actual)), f'Test #{i} failed: {test["comment"]}')
-        s.reset()
-        s.draw('a' * s.columns)
-        s.draw('\u0306')
-        self.ae(str(s.line(0)), 'a' * s.columns + '\u0306')
-        s.reset()
-        s.draw('\0')
-        self.ae(str(s.line(0)), '')
+        # Drawing a combining char after a full line and NUL are draw_combining_and_nul in screen_tests.json
 
     def test_set_uint_at_address(self):
         import platform

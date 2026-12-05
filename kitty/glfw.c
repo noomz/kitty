@@ -1203,9 +1203,9 @@ update_allowed_mimes_for_drop(GLFWDropEvent *ev) {
 static void
 read_drop_data(GLFWwindow *window, GLFWDropEvent *ev) {
     RAII_PyObject(chunk, PyBytes_FromStringAndSize(NULL, 8192));
-#define finish(ok)                                                                        \
-    ev->finish_drop(window, ok ? GLFW_DRAG_OPERATION_COPY : GLFW_DRAG_OPERATION_GENERIC); \
-    Py_CLEAR(global_state.drop_dest.data);                                                \
+#define finish(ok)                                                                     \
+    ev->finish_drop(window, ok ? GLFW_DRAG_OPERATION_COPY : GLFW_DRAG_OPERATION_NONE); \
+    Py_CLEAR(global_state.drop_dest.data);                                             \
     if (PyErr_Occurred()) PyErr_Print()
     if (!chunk) {
         finish(false);
@@ -1303,7 +1303,7 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                 }
                 if (ev->type == GLFW_DROP_DROP) {
                     call_boss(modal_input_blocked, "K", modal_id);
-                    ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC);
+                    ev->finish_drop(window, GLFW_DRAG_OPERATION_NONE);
                 } else {
                     ev->num_mimes = 0;
                     zero_at_ptr(&ev->operation);
@@ -1352,7 +1352,12 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                     ev->operation.preferred = GLFW_DRAG_OPERATION_MOVE;
                     ev->operation.allowed = GLFW_DRAG_OPERATION_MOVE;
                 } else {
-                    ev->operation.preferred = GLFW_DRAG_OPERATION_MOVE;
+                    // The dropped data is only ever copied, so prefer copy,
+                    // a move would make some sources delete it. Allow move
+                    // for sources that only allow moving.
+                    const bool source_disallows_copy =
+                        ev->operation.source_actions && !(ev->operation.source_actions & (GLFW_DRAG_OPERATION_COPY | GLFW_DRAG_OPERATION_GENERIC));
+                    ev->operation.preferred = source_disallows_copy ? GLFW_DRAG_OPERATION_MOVE : GLFW_DRAG_OPERATION_COPY;
                     ev->operation.allowed = GLFW_DRAG_OPERATION_MOVE | GLFW_DRAG_OPERATION_COPY;
                 }
             }
@@ -1370,6 +1375,7 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                 on_drop_move, "KiiOO", os_window->id, os_window->last_drag_event.x, os_window->last_drag_event.y, ev->from_self ? Py_True : Py_False, Py_True);
             break;
         case GLFW_DROP_DROP:
+            global_state.drop_dest.drop_generation++;
             if (w && OPT(focus_follows_mouse).on_drop) {
                 wid = w->id;
                 call_boss(set_active_window, "KO", wid, Py_True);
@@ -1378,7 +1384,7 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                 os_window = os_window_for_id(os_window_id);
                 w = window_for_window_id(wid);
                 if (!os_window || (is_client_drop && !w)) {
-                    ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC);
+                    ev->finish_drop(window, GLFW_DRAG_OPERATION_NONE);
                     break;
                 }
                 global_state.callback_os_window = os_window;
@@ -1410,7 +1416,7 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                 update_allowed_mimes_for_drop(ev);
                 ev->num_mimes = remove_duplicate_mimes(ev->mimes, ev->num_mimes);
                 global_state.drop_dest.num_left = ev->num_mimes;
-                if (!global_state.drop_dest.num_left || !(global_state.drop_dest.data = PyDict_New())) { ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC); }
+                if (!global_state.drop_dest.num_left || !(global_state.drop_dest.data = PyDict_New())) { ev->finish_drop(window, GLFW_DRAG_OPERATION_NONE); }
             }
             break;
         case GLFW_DROP_DATA_AVAILABLE:
@@ -1420,11 +1426,11 @@ drop_dest_callback(GLFWwindow *window, GLFWDropEvent *ev) {
                         char buf[3072];
                         ssize_t ret = ev->read_data(window, ev, buf, sizeof(buf));
                         drop_dispatch_data(w, ev->mimes[0], buf, ret);
-                        if (ret < 0) ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC);
+                        if (ret < 0) ev->finish_drop(window, GLFW_DRAG_OPERATION_NONE);
                     }
                 }
             } else {
-                if (!global_state.drop_dest.data) ev->finish_drop(window, GLFW_DRAG_OPERATION_GENERIC);
+                if (!global_state.drop_dest.data) ev->finish_drop(window, GLFW_DRAG_OPERATION_NONE);
                 else read_drop_data(window, ev);
             }
             break;
@@ -1543,6 +1549,10 @@ drag_source_callback(GLFWwindow *window UNUSED, GLFWDragEvent *ev) {
             ds.was_canceled = true;
             /* fallthrough */
         case GLFW_DRAG_FINSHED:
+            if (t == GLFW_DRAG_FINSHED) {
+                ds.final_action = ev->action;
+                ds.final_action_confirmed = ev->action_confirmed;
+            }
             if (is_client_drag) drag_notify(w, DRAG_NOTIFY_FINISHED);
             finish break;
     }
@@ -4565,6 +4575,7 @@ init_glfw(PyObject *m) {
 // constants {{{
 #define ADDC(n) \
     if (PyModule_AddIntConstant(m, #n, n) != 0) return false;
+    ADDC(GLFW_DRAG_OPERATION_NONE);
     ADDC(GLFW_DRAG_OPERATION_MOVE);
     ADDC(GLFW_DRAG_OPERATION_COPY);
     ADDC(GLFW_DRAG_OPERATION_GENERIC);

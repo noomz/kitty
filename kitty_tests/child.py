@@ -172,6 +172,18 @@ time.sleep(300)
         c.kitty_wrappers = wrappers
         return c
 
+    def test_cwd_of_nonexistent_process(self):
+        # A failed lookup must not return the cwd of the previous one. Use a
+        # pid larger than the maximum pid on any supported OS so it can never
+        # refer to a live process.
+        ans = []
+        for pid in (os.getpid(), 2**30):
+            try:
+                ans.append(cwd_of_process(pid))
+            except (OSError, ValueError):
+                ans.append(None)
+        self.ae(ans, [os.path.realpath(os.getcwd()), None])
+
     def test_root_pid(self):
         with tempfile.TemporaryDirectory() as tdir:
             tdir = os.path.realpath(tdir)
@@ -825,3 +837,48 @@ read -r _
         self._fork(argv=sw.cmd, launch_request=sw.launch_request, user_func=self._recording(None))
         self.ae(self.contexts[-1].argv, tuple(shell))
         self.assertTrue(self.contexts[-1].is_default_shell)
+
+
+class FirstWindowExitCodeTest(BaseTest):
+    def test_first_window_exit_code(self) -> None:
+        from kitty.boss import FirstWindowExitCode
+
+        errors: list[str] = []
+
+        def run(script: str, exited: bool = False, timeout: float = 5) -> int:
+            p = subprocess.Popen(['/bin/sh', '-c', script], start_new_session=True, stdout=subprocess.PIPE)
+            try:
+                assert p.stdout is not None
+                if exited:  # wait for the program to exit, without reaping it
+                    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+                else:  # wait for the program to be ready to be hung up
+                    self.ae(p.stdout.readline(), b'ready\n')
+                fw = FirstWindowExitCode()
+                fw.pid = p.pid
+                with patch('kitty.boss.log_error', errors.append):
+                    return fw.wait_for_exit(timeout)
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+                p.stdout.close()
+
+        # The exit code of a program that has exited
+        self.ae(run('exit 17', exited=True), 17)
+        # Programs still running are hung up, as when closing their window
+        self.ae(run('echo ready; sleep 10'), 128 + signal.SIGHUP)
+        self.assertFalse(errors)
+        # Programs that do not exit when hung up are not waited for forever
+        self.ae(run('trap "" HUP; echo ready; sleep 10', timeout=0.02), 1)
+        self.ae(len(errors), 1)
+        self.assertIn('did not exit', errors[0])
+        # The exit code reported by the child monitor is used without waiting,
+        # with 128 + the signal number for programs killed by a signal
+        fw = FirstWindowExitCode()
+        fw.pid = -1
+        for wait_status, expected in ((0, 0), (17 << 8, 17), (signal.SIGTERM, 128 + signal.SIGTERM), (signal.SIGKILL, 128 + signal.SIGKILL)):
+            fw.on_child_death(wait_status, None)
+            self.ae(fw.wait_for_exit(), expected)
+        # No program was started
+        with patch('kitty.boss.log_error', errors.append):
+            self.ae(FirstWindowExitCode().wait_for_exit(), 1)
