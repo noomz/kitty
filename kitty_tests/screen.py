@@ -894,6 +894,29 @@ class TestScreen(BaseTest):
         parse_bytes(screen, b'\x1b]8;id=a\xffb;http://x/\xffa\xe4\xb8b\xe4\xb8\x1b\\X\x1b]8;;\x1b\\')
         self.assertIn('\x1b]8;id=a\ufffdb;http://x/\ufffda\ufffdb\ufffd\x1b\\X' + closing, as_text(screen, as_ansi=True))
 
+    def test_pager_history_hyperlink_export(self):
+        # The text after the scrollback pager history continues or closes the hyperlink left open at its end, the rest of
+        # this test is in screen_tests.json
+        from kitty.window import as_text, cmd_output
+
+        closing = '\x1b]8;;\x1b\\'
+        # The hyperlink ends with the last line of the pager history, or continues on the oldest line of the history
+        for linked, after, pagerhist_end, expected_ids in (
+            ('LINK', 'b\r\nc\r\nd\r\ne', 'LINK\r\n', [1, 0, 0, 0, 0]),
+            ('LINKxy', 'b\r\nc\r\nd', 'LINK\r', [1, 1, 0, 0, 0]),
+        ):
+            s = self.create_screen(cols=4, lines=2, scrollback=1)
+            parse_bytes(s, f'\x1b]133;A\x07$ p\r\n\x1b]133;C\x07\x1b]8;;http://A\x1b\\{linked}{closing}\r\n{after}'.encode())
+            self.assertTrue(s.historybuf.pagerhist_as_text().endswith(pagerhist_end))
+            for output, first_row in ((as_text(s, as_ansi=True, add_history=True), 1), (cmd_output(s, as_ansi=True), 0)):
+                with self.subTest(linked=linked, first_row=first_row):
+                    self.ae(output.count(closing), 1)
+                    replay = self.create_screen(cols=4, lines=8)
+                    parse_bytes(replay, output.replace('\n', '\r\n').encode())
+                    rows = range(first_row, first_row + len(expected_ids))
+                    self.ae([replay.line(y).hyperlink_ids()[0] for y in rows], expected_ids)
+            self.assertNotIn('\x1b', as_text(s, add_history=True))
+
     def test_wrapping_serialization(self):
         from kitty.window import as_text
 
@@ -1010,6 +1033,21 @@ class TestScreen(BaseTest):
             parse_bytes(s, f'\r\x1b]8;;{url}\x1b\\L\x1b]8;;\x1b\\'.encode())
             self.ae(s.hyperlink_at(0, 0), url)
         self.assertLess(len(s.hyperlinks_as_set()), 8192)
+
+    def test_hyperlink_collection_of_paused_cells(self) -> None:
+        # The cells of the snapshot taken when rendering is paused follow the
+        # renumbering of the hyperlinks and keep theirs alive
+        s = self.create_screen(cols=6, lines=2)
+        parse_bytes(s, b'\x1b]8;;http://X\x1b\\x\x1b]8;;\x1b\\\r\n\x1b]8;;http://A\x1b\\a\x1b]8;;\x1b\\')
+        self.assertTrue(s.pause_rendering(True, 5000))
+        parse_bytes(s, b'\x1b[H\x1b[2K')  # http://X is now only in the snapshot
+        s.garbage_collect_hyperlink_pool()
+        self.ae(s.test_hyperlink_of_line_for_cursor(0, 0), 'http://X')
+        self.ae(s.test_hyperlink_of_line_for_cursor(0, 1), 'http://A')
+        self.assertTrue(s.pause_rendering(False))
+        self.assertIsNone(s.test_hyperlink_of_line_for_cursor(0, 0))
+        self.ae(s.test_hyperlink_of_line_for_cursor(0, 1), 'http://A')
+        # The overlay cells are in test_hyperlink_collection_of_overlay_cells in fonts.py, as they need rendering
 
     def test_text_cache_garbage_collection(self):
         # The rest of this test is in screen_tests.json
@@ -1483,6 +1521,8 @@ class TestScreen(BaseTest):
         osc21(background='#ff0000', **{'1': '#00ff00'})
         theme(light)
         check(red, black, green, Color(12, 12, 12))
+        # the configured background ignores the background set by the program
+        self.ae(cp.configured_default_bg, white)
         # and are reset to the new configured colors
         parse_bytes(s, b'\x1b]21;background;1\a')
         check(white, black, Color(11, 11, 11), Color(12, 12, 12))
@@ -1509,6 +1549,7 @@ class TestScreen(BaseTest):
         check(blue, white, Color(1, 1, 1), red)
         osc21(background='#00ff00', **{'2': '#00ff00'})
         check(green, white, Color(1, 1, 1), green)
+        self.ae(cp.configured_default_bg, blue)
         parse_bytes(s, b'\x1b]21;background;2\a')
         check(blue, white, Color(1, 1, 1), red)
         osc21(background='#00ff00', **{'2': '#00ff00'})
@@ -1573,6 +1614,128 @@ class TestScreen(BaseTest):
         # generated from the window layer colors
         theme({'background': int(blue)}, COLOR_LAYER_WINDOW)
         self.ae(pal(213), generated({**light, 'background': int(blue)}))
+
+    def test_color_scheme_preference_notification(self):
+        from unittest.mock import patch
+
+        from kitty.fast_data_types import COLOR_LAYER_GLOBAL, COLOR_LAYER_OVERRIDE, COLOR_LAYER_SESSION, patch_color_profiles
+        from kitty.window import Window
+
+        s = self.create_screen()
+        cp = s.color_profile
+        black, white = Color(0, 0, 0), Color(255, 255, 255)
+        bg_changes = []
+
+        class Boss:
+            def default_bg_changed_for(self, window_id: int) -> None:
+                bg_changes.append(window_id)
+
+        class W:
+            id = 1
+            screen = s
+            background_state = Window.background_state
+            on_background_maybe_changed = Window.on_background_maybe_changed
+            report_color_scheme_preference_if_wanted = Window.report_color_scheme_preference_if_wanted
+            report_color_scheme_preference = Window.report_color_scheme_preference
+
+        w = W()
+
+        def theme(bg, layer=COLOR_LAYER_GLOBAL, bg_changed=False):
+            before = w.background_state()
+            patch_color_profiles({'background': int(bg)}, None, (cp,), layer)
+            s.callbacks.clear()
+            del bg_changes[:]
+            with patch('kitty.window.get_boss', Boss):
+                w.on_background_maybe_changed(before)
+            self.ae(bg_changes, [1] if bg_changed else [])
+            return s.callbacks.wtcbuf
+
+        patch_color_profiles({'background': int(black)}, None, (cp,), COLOR_LAYER_GLOBAL)
+        s.callbacks.report_color_scheme_preference = w.report_color_scheme_preference
+        parse_bytes(s, b'\x1b[?2031h')
+        self.ae(theme(white, bg_changed=True), b'\x1b[?997;2n')
+        # no notification when the preference does not change
+        self.ae(theme(Color(250, 250, 250), bg_changed=True), b'')
+        # colors set as if by the program, such as by set-colors without
+        # --configured, do not change the preference
+        self.ae(theme(black, COLOR_LAYER_OVERRIDE, bg_changed=True), b'')
+        # the program set the background, so it does not change, but it is
+        # still notified of the changed preference
+        theme(white)
+        self.ae(theme(black), b'\x1b[?997;1n')
+        theme(white)
+        self.ae(cp.default_bg, black)
+        # querying the preference gives the same answer as the notification
+        s.callbacks.clear()
+        parse_bytes(s, b'\x1b[?996n')
+        self.ae(s.callbacks.wtcbuf, b'\x1b[?997;2n')
+        # session color schemes are part of the configured background
+        self.ae(theme(black, COLOR_LAYER_SESSION), b'\x1b[?997;1n')
+        # no notification without mode 2031
+        parse_bytes(s, b'\x1b[?2031l')
+        self.ae(theme(white, COLOR_LAYER_SESSION), b'')
+
+    def test_system_color_scheme_preference_notification(self):
+        import json
+        from base64 import b64encode
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from kitty.boss import Boss
+        from kitty.colors import SessionColorSchemes, ThemeColors
+        from kitty.fast_data_types import set_boss
+        from kitty.window import Watchers, Window
+
+        # Minimal Window and Boss objects that do not run the real constructors,
+        # they have only the attributes used when applying color schemes and
+        # notifying about background changes. os_window_map is empty, so
+        # Boss.default_bg_changed_for() does not touch tabs or OS windows.
+        class TestWindow(Window):
+            def __init__(self, window_id, screen):
+                self.id, self.os_window_id, self.screen = window_id, 0, screen
+                self.session_color_schemes = SessionColorSchemes()
+                self.watchers = Watchers()
+                screen.callbacks.report_color_scheme_preference = self.report_color_scheme_preference
+
+            def refresh(self, reload_all_gpu_data=False):
+                self.screen.mark_as_dirty()
+
+        plain, ssh = (TestWindow(i, self.create_screen()) for i in (1, 2))
+        ssh.screen.callbacks.handle_remote_color_scheme = ssh.handle_remote_color_scheme
+
+        class TestBoss(Boss):
+            @property
+            def all_windows(self):
+                return iter((plain, ssh))
+
+        boss = TestBoss.__new__(TestBoss)
+        boss.args = SimpleNamespace(debug_rendering=False)
+        boss.os_window_map = {}
+        boss.window_id_map = {w.id: w for w in boss.all_windows}
+        set_boss(boss)
+        self.addCleanup(set_boss, None)
+
+        with (
+            tempfile.TemporaryDirectory() as config_dir,
+            patch('kitty.colors.config_dir', config_dir),
+            patch('kitty.boss.theme_colors', ThemeColors()),
+            patch('kitty.window.glfw_get_system_color_theme', return_value='light'),
+        ):
+            (Path(config_dir) / 'light-theme.auto.conf').write_text('background #ffffff\n')
+            (Path(config_dir) / 'dark-theme.auto.conf').write_text('background #000000\n')
+            boss.on_system_color_scheme_change('light', False)
+            variants = b64encode(json.dumps({'dark': {'background': 0xFFFFFF}}).encode())
+            parse_bytes(ssh.screen, b'\x1b[#P\x1bP@kitty-color-scheme|' + variants + b'\x1b\\')
+            for w in boss.all_windows:
+                parse_bytes(w.screen, b'\x1b[?2031h\x1b[?996n')
+                self.ae(w.screen.callbacks.wtcbuf, b'\x1b[?997;2n')
+                w.screen.callbacks.clear()
+            boss.on_system_color_scheme_change('dark', False)
+            self.ae(plain.screen.callbacks.wtcbuf, b'\x1b[?997;1n')
+            self.ae(ssh.screen.callbacks.wtcbuf, b'')
+            parse_bytes(ssh.screen, b'\x1b[?996n')
+            self.ae(ssh.screen.callbacks.wtcbuf, b'\x1b[?997;2n')
 
     def test_session_color_schemes(self):
         from kitty.colors import SessionColorSchemes, parse_color_scheme_variants

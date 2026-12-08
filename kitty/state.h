@@ -672,7 +672,9 @@ typedef struct OSWindow {
     } indirect_output;
     gpu_texture_t persist_texture_id;
     gpu_render_target_t persist_fbo_id;
-    uint32_t persist_texture_generation;
+    int persist_texture_width, persist_texture_height;
+    // The size of the top left area of the persist texture that holds content written by shaders
+    int persist_valid_width, persist_valid_height;
     unsigned int active_tab, num_tabs, capacity, last_active_tab, last_num_tabs, last_active_window_id;
     bool focused_at_last_render, needs_render, needs_layers;
     unsigned keep_rendering_till_swap;
@@ -765,6 +767,9 @@ typedef struct OSWindow {
         // Bitmask of the groups whose pointer_map() functions data was computed
         // from, zero when there are none and so pointer events are not moved
         uint32_t groups;
+        // Render target, belonging to the context of this OS Window, for the
+        // pointer map texture shared by all OS Windows
+        gpu_render_target_t framebuffer_id;
     } pointer_map;
 } OSWindow;
 
@@ -860,17 +865,18 @@ typedef struct GlobalState {
         bool drag_started;
         double x, y;
     } window_being_dragged;
+    // Textures shared by all OS Windows, each of which renders into them with
+    // render targets of its own, see OSWindow.indirect_output and
+    // OSWindow.pointer_map for the pointer map texture. With OpenGL,
+    // render targets belong to the context they were created in, so they must
+    // never be global.
     struct {
         gpu_texture_t texture_id;
-        gpu_render_target_t framebuffer_id;
         uint32_t texture_generation;
         int width, height;
         gpu_texture_t extra_texture_id;
-        gpu_render_target_t extra_texture_setup_fbo_id;
         gpu_texture_t texture_a_id;
-        gpu_render_target_t texture_a_fbo_id;
         gpu_texture_t texture_b_id;
-        gpu_render_target_t texture_b_fbo_id;
     } layers_render_texture;
 } GlobalState;
 
@@ -899,8 +905,14 @@ sprite_index_to_pos(unsigned idx, unsigned xnum, unsigned ynum, unsigned *x, uns
 // Initialize the GPU driver, returns false on failure, with the error available from gpu_last_error()
 bool initialize_gpu(void);
 void free_vao(ssize_t vao_idx);
+void free_layers_render_texture(void);
+void free_render_targets_for_os_window(OSWindow *w);
+void create_render_targets_for_os_window(OSWindow *w);
+void recreate_gpu_resources_for_os_window(OSWindow *w);
+void free_pointer_map_texture(void);
 void cleanup_shader_resources_on_terminate(void);
 bool remove_os_window(id_type os_window_id);
+void release_gpu_resources_for_os_window(OSWindow *w);
 gpu_surface_t make_os_window_context_current(OSWindow *w);
 void set_os_window_size(OSWindow *os_window, int x, int y);
 void get_os_window_size(OSWindow *os_window, int *w, int *h, int *fw, int *fh);

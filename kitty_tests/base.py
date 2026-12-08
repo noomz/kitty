@@ -382,6 +382,7 @@ class SharedTestStep(TypedDict, total=False):
     history: str
     cursor: dict[str, object]
     cells: list[list[object]]
+    style_table: dict[str, object]
     cpu_cells: list[list[object]]
     wcswidth: dict[str, int]
     written: str
@@ -502,8 +503,11 @@ SMOOTH_SCROLL_NO_POSITION = -(2**31)
 def command_fields(event: str, fields: dict[str, object]) -> dict[str, object]:
     # command structs as their specified fields with flags as strings. A field
     # is specified when non-zero, except for the position of smooth scroll
-    # commands, for which zero is a valid position
+    # commands, for which zero is a valid position. Glyph protocol commands
+    # have all the fields that were parsed, as zero is a valid value for them.
     ans: dict[str, object] = {}
+    if event == 'glyph_command':
+        return {k: v.decode() if isinstance(v, bytes) else as_json(v) for k, v in fields.items()}
     for k, v in fields.items():
         k = k or 'payload'
         if isinstance(v, bytes):
@@ -523,7 +527,12 @@ class EventDump(list[str | list[object]]):
         if not a or a[0] == 'bytes':
             return
         event = str(a[0])
-        args = [command_fields(event, x) if isinstance(x, dict) else cnv(x) for x in a[1:]]
+        try:
+            args = [command_fields(event, x) if isinstance(x, dict) else cnv(x) for x in a[1:]]
+        except UnicodeDecodeError:
+            # events with strings that are not valid UTF-8 are not recorded,
+            # as the C parser fails to build the arguments of some of them
+            return
         if event == 'draw':
             text = str(args[0])
             if self and isinstance(self[-1], str):
@@ -850,9 +859,12 @@ class BaseTest(TestCase):
                 if not isinstance(attrs, dict):
                     raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')
                 for x, y in cells_in(pos):
-                    cell = s.line(y).cursor_from(x)
+                    cell = line_at(s, y).cursor_from(x)
                     for attr, val in attrs.items():
                         self.ae(val, as_test_value(attr, getattr(cell, attr)), f'{msg} cell: {x}, {y} {attr}')
+            if 'style_table' in step:
+                info = s.style_table_info()
+                self.ae(step['style_table'], {k: info[k] for k in step['style_table']}, f'{msg} style_table')
             for *pos, attrs in step.get('cpu_cells', ()):
                 if not isinstance(attrs, dict):
                     raise TypeError(f'{msg}: invalid cell attributes: {attrs!r}')

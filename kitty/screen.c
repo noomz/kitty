@@ -880,6 +880,8 @@ has_multicell_in_range(const CPUCell *cells, index_type x_start, index_type x_li
 
 static void
 nuke_multicell_char_intersecting_with(Screen *self, index_type x_start, index_type x_limit, index_type y_start, index_type y_limit, bool replace_with_spaces) {
+    // The cursor can be past the last column, with a wrap pending, and the cells after the line are those of another line
+    x_limit = MIN(x_limit, self->columns);
     for (index_type y = y_start; y < y_limit; y++) {
         CPUCell *cp;
         linebuf_init_cells(self->linebuf, y, &cp, NULL);
@@ -2981,7 +2983,8 @@ garbage_collect_style_table(Screen *self, unsigned quantize_bits, bool degraded_
     CellStyleTable *t = self->style_table;
     StyleTableGC *gc = style_table_gc_begin(t, quantize_bits);
     if (!gc) return false; // allocation failure, table left unchanged
-    // Screen cells first, so they get exact styles even if the table overflows
+    // Screen cells first, so they keep their exact styles and the table cannot
+    // overflow, see style_table_gc_map()
     style_gc_process_linebuf(t, gc, self->main_linebuf);
     style_gc_process_linebuf(t, gc, self->alt_linebuf);
     style_gc_process_linebuf(t, gc, paused_linebuf_in_use(self));
@@ -4358,6 +4361,12 @@ void
 screen_handle_dnd_command(Screen *self, const DnDCommand *cmd_, const uint8_t *payload) {
     Window *w;
     if (!self->window_id || !(w = window_for_window_id(self->window_id))) return;
+    // Queries are allowed while a chunked transfer is in progress and must
+    // not disturb it
+    if (cmd_->type == 'q') {
+        dnd_query(w, cmd_->client_id);
+        return;
+    }
     const DnDCommand *cmd;
     DnDCommand copy;
     if (self->dnd_chunking.active) {
@@ -4409,9 +4418,6 @@ screen_handle_dnd_command(Screen *self, const DnDCommand *cmd_, const uint8_t *p
         } break;
         case 'k': {
             drag_remote_file_data(w, cmd->cell_x, cmd->cell_y, cmd->pixel_x, cmd->pixel_y, cmd->more != 0, payload, cmd->payload_sz);
-        } break;
-        case 'q': {
-            dnd_query(w, cmd->client_id);
         } break;
     }
 }
@@ -9021,22 +9027,32 @@ range_bidi_above(void *x) {
 
 static PyObject *
 as_text(Screen *self, PyObject *args) {
-    return as_text_generic(args, self, get_visual_line, visual_row_cells, self->lines, &self->as_ansi_buf, false, visual_bidi_above, false);
+    return as_text_generic(args, self, get_visual_line, visual_row_cells, self->lines, &self->as_ansi_buf, false, visual_bidi_above, 0, false);
 }
 
 static PyObject *
 as_text_non_visual(Screen *self, PyObject *args) {
-    return as_text_generic(args, self, get_range_line, range_row_cells_, self->lines, &self->as_ansi_buf, false, range_bidi_above, false);
+    return as_text_generic(args, self, get_range_line, range_row_cells_, self->lines, &self->as_ansi_buf, false, range_bidi_above, 0, false);
 }
 
 static PyObject *
 as_text_for_history_buf(Screen *self, PyObject *args) {
-    return as_text_generic(args, self, get_history_line, history_row_cells, self->historybuf->count, &self->as_ansi_buf, true, pagerhist_bidi_above, false);
+    return as_text_generic(
+        args,
+        self,
+        get_history_line,
+        history_row_cells,
+        self->historybuf->count,
+        &self->as_ansi_buf,
+        true,
+        pagerhist_bidi_above,
+        historybuf_pagerhist_hyperlink_open(self->historybuf),
+        false);
 }
 
 static PyObject *
 as_text_generic_wrapper(Screen *self, PyObject *args, get_line_func get_line) {
-    return as_text_generic(args, self, get_line, range_row_cells_, self->lines, &self->as_ansi_buf, false, range_bidi_above, false);
+    return as_text_generic(args, self, get_line, range_row_cells_, self->lines, &self->as_ansi_buf, false, range_bidi_above, 0, false);
 }
 
 static PyObject *
@@ -9338,11 +9354,22 @@ cmd_output(Screen *self, PyObject *args) {
     }
     // The caller then puts the scrollback pager history before the output
     const bool after_pagerhist = oo.reached_upper_limit && self->linebuf == self->main_linebuf && OPT(scrollback_pager_history_size) > 0;
-    if (found) {
+    if (found || after_pagerhist) {
+        // With no output found below the pager history, no line is written, only the close of the hyperlink left open at
+        // its end, as the output is then all in the pager history
         RAII_PyObject(
             ret,
             as_text_generic(
-                as_text_args, &oo, get_line_from_offset, offset_row_cells, oo.num_lines, &self->as_ansi_buf, false, offset_bidi_above, after_pagerhist));
+                as_text_args,
+                &oo,
+                get_line_from_offset,
+                offset_row_cells,
+                found ? oo.num_lines : 0,
+                &self->as_ansi_buf,
+                false,
+                offset_bidi_above,
+                historybuf_pagerhist_hyperlink_open(self->historybuf),
+                after_pagerhist));
         if (!ret) return NULL;
     }
     if (after_pagerhist) Py_RETURN_TRUE;
@@ -9418,6 +9445,18 @@ test_text_of_line_for_cursor(Screen *self, PyObject *args) {
     if (!line) Py_RETURN_NONE;
     RAII_ANSIBuf(buf);
     return line_as_unicode(line, false, &buf);
+}
+
+static PyObject *
+test_hyperlink_of_line_for_cursor(Screen *self, PyObject *args) {
+    unsigned int x, y;
+    if (!PyArg_ParseTuple(args, "II", &x, &y)) return NULL;
+    Line overlay_line;
+    Line *line = screen_line_for_cursor(self, x, y, &overlay_line);
+    if (!line || x >= line->xnum || !line->cpu_cells[x].hyperlink_id) Py_RETURN_NONE;
+    const char *url = get_hyperlink_for_id(self->hyperlink_pool, line->cpu_cells[x].hyperlink_id, true);
+    if (!url) Py_RETURN_NONE;
+    return PyUnicode_FromString(url);
 }
 
 static PyObject *
@@ -11554,6 +11593,7 @@ static PyMethodDef methods[] = {
     METHODB(test_large_cursor_extent, METH_VARARGS),
     METHODB(test_gc_style_table, METH_VARARGS),
     METHODB(test_draw_overlay_line, METH_VARARGS),
+    METHODB(test_hyperlink_of_line_for_cursor, METH_VARARGS),
     METHODB(test_update_overlay_text, METH_VARARGS),
     METHODB(restore_scrollback, METH_O),
     METHODB(cursor_prompt_line, METH_NOARGS),

@@ -245,6 +245,9 @@ Detailed list of changes
   driver fails to map a GPU buffer, for example when it is out of memory
   (:iss:`10976`)
 
+- OpenGL: Fix the GPU memory of a closed OS window not being freed until kitty
+  exits
+
 - Fix various text rendering issues: pointed Hebrew and Arabic lam-alef
   ligatures being grouped with the wrong cells (:iss:`10891`), combining chars
   at the start of a soft wrapped line not being drawn (:iss:`10929`), the
@@ -278,6 +281,18 @@ Detailed list of changes
 
 - :doc:`dnd kitten </kittens/dnd>`: Preserve an existing destination file when
   replacing it with a dropped directory fails (:pull:`10963`)
+
+- :doc:`DnD protocol </dnd-protocol>`: Indicate whether the target of a dropped
+  symlink is a file or a directory using a new ``T`` key, needed to recreate
+  symlinks on platforms such as Windows (:iss:`11025`). Terminals that accept
+  this key in data sent by drag sources advertise it in their response to the
+  protocol support query. The :doc:`dnd kitten </kittens/dnd>` uses it when
+  dragging symlinks to remote machines. kitty now ignores unknown keys in DnD
+  protocol escape codes, as required by the specification
+
+- :doc:`DnD protocol </dnd-protocol>`: Fix queries for protocol support sent
+  while a chunked transfer is in progress being treated as part of the transfer
+  instead of being answered
 
 - :doc:`DnD protocol </dnd-protocol>`: Report the action the drop target
   actually performed when a drag finishes, so that programs only delete moved
@@ -401,6 +416,31 @@ Detailed list of changes
 - URL detection: Fix short URLs followed by a space or other character that is
   not part of them, not being detected under the mouse at some characters of
   their prefix, such as the ``p`` of ``http://ab.de``
+
+- Fix programs that set their own background color not being notified of
+  light/dark color scheme preference changes via mode 2031. The reported
+  preference is now always that of the configured background color, ignoring
+  any background set by the program or by :ref:`at-set-colors` without
+  :option:`--configured <kitten @ set-colors --configured>`, and programs are
+  notified only when it changes (:pull:`11040`). When the system theme changes,
+  kitty applies both the automatic theme and the SSH session colors before
+  reporting the new preference.
+
+- Linux: Add translations of the names and descriptions in the desktop files
+  for many languages
+
+- Fix text following a hyperlink at the end of a line being shown as part of
+  that link, or of a different link, when viewing the scrollback in a pager or
+  getting it, or the output of a command, as ANSI text
+
+- Fix text drawn while a hyperlink is open, or shown while rendering is paused,
+  sometimes linking to a different URL, or to none, after unused hyperlinks are
+  freed
+
+- Bash integration: Fix :ref:`clone-in-kitty <clone_shell>` on bash >= 5.2
+  dropping all environment variables that sort after an exported variable
+  without a value, such as ``OLDPWD`` before the first ``cd``, so that
+  ``PATH`` and ``VIRTUAL_ENV`` were not cloned
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

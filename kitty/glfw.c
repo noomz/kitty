@@ -418,9 +418,10 @@ cocoa_out_of_sequence_render(OSWindow *window) {
             request_tick_callback();
             return;
         }
-        // Recreation creates a new context, which does not inherit per-context
-        // state such as uniform buffer binding points
-        bind_shader_globals_to_current_context();
+        // Recreation creates a new context, which does not have the per-context
+        // objects and state, such as vertex arrays, framebuffers and uniform
+        // buffer binding points, of the old one
+        recreate_gpu_resources_for_os_window(window);
     }
 
     bool rendered = false;
@@ -2913,6 +2914,8 @@ destroy_os_window(OSWindow *w) {
         // Ensure mouse cursor is visible and reset to default shape, needed on macOS
         show_mouse_cursor(w->handle);
         glfwSetCursor(w->handle, NULL);
+        // The GPU objects of the window must be freed while its GPU surface still exists
+        release_gpu_resources_for_os_window(w);
         // The GPU surface must be destroyed before the native window it renders into
         if (w->gpu_surface) gpu_surface_destroy(w->gpu_surface);
         w->gpu_surface = GPU_NULL_HANDLE;

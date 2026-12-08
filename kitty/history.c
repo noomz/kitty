@@ -143,6 +143,9 @@ pagerhist_clear(HistoryBuf *self) {
     if (self->pagerhist) pagerhist_forget_last_line(self->pagerhist);
     if (self->pagerhist && self->pagerhist->ringbuf) {
         self->pagerhist->bidi_open = 0;
+        self->pagerhist->active_hyperlink_id = 0;
+        // there is nothing to rewrap, and what is written after it is at the current width
+        self->pagerhist->rewrap_needed = false;
         ringbuf_reset(self->pagerhist->ringbuf);
         size_t rsz = initial_pagerhist_ringbuf_sz(self->pagerhist->maximum_size);
         void *rbuf = ringbuf_new(rsz);
@@ -393,12 +396,14 @@ pagerhist_push(HistoryBuf *self, ANSIBuf *as_ansi_buf) {
     HistoryNeighbourRows neighbours = {.historybuf = self, .lnum = self->count - 1};
     ANSILineState s = {.output_buf = as_ansi_buf, .bidi_open = ph->bidi_open, .neighbour_row = history_neighbour_row, .neighbour_row_ctx = &neighbours};
     as_ansi_buf->len = 0;
+    as_ansi_buf->active_hyperlink_id = ph->active_hyperlink_id;
     const bool continued = l.cpu_cells[l.xnum - 1].next_char_was_wrapped;
     ansi_bidi_row_start(&s, &l);
     line_as_ansi(&l, &s, 0, l.xnum, 0, true);
     ansi_bidi_row_end(&s, continued);
     pagerhist_write_bytes(ph, (const uint8_t *)"\x1b[m", 3);
     if (pagerhist_write_ucs4(ph, as_ansi_buf->buf, as_ansi_buf->len)) {
+        ph->active_hyperlink_id = as_ansi_buf->active_hyperlink_id;
         pagerhist_remember_last_line(ph, l.cpu_cells, l.xnum);
         ph->bidi_open = s.bidi_open;
         char line_end[2];
@@ -726,6 +731,18 @@ pagerhist_remove_char(PagerHistoryBuf *ph, unsigned *count, uint8_t record[8]) {
     return codep;
 }
 
+void
+historybuf_remap_pagerhist_hyperlink(HistoryBuf *self, const hyperlink_id_type *map, size_t map_sz) {
+    // The garbage collection of the hyperlink pool renumbers the hyperlinks of the cells, the hyperlink open at the end
+    // of the pager history must follow, otherwise its old id can be that of another hyperlink, which the line written
+    // next would then not open. A hyperlink no cell has is dropped from the pool while it is still open in the pager
+    // history, it gets an id no hyperlink has, so that the line written next closes it or opens its own.
+    PagerHistoryBuf *ph = self->pagerhist;
+    if (!ph || !ph->active_hyperlink_id) return;
+    const hyperlink_id_type new_id = ph->active_hyperlink_id < map_sz ? map[ph->active_hyperlink_id] : 0;
+    ph->active_hyperlink_id = new_id ? new_id : HYPERLINK_MAX_NUMBER;
+}
+
 static void
 pagerhist_rewrap_to(HistoryBuf *self, index_type cells_in_line) {
     PagerHistoryBuf *ph = self->pagerhist;
@@ -734,6 +751,7 @@ pagerhist_rewrap_to(HistoryBuf *self, index_type cells_in_line) {
     if (!nph) return;
     nph->maximum_size = ph->maximum_size;
     nph->bidi_open = ph->bidi_open;
+    nph->active_hyperlink_id = ph->active_hyperlink_id;
     nph->ringbuf = ringbuf_new(MIN(ph->maximum_size, ringbuf_capacity(ph->ringbuf) + 4096));
     if (!nph->ringbuf) {
         free(nph);
@@ -873,7 +891,8 @@ as_text_history_buf(HistoryBuf *self, PyObject *args, ANSIBuf *output) {
     GetLineWrapper glw = {.self = self};
     glw.line.xnum = self->xnum;
     glw.line.text_cache = self->text_cache;
-    PyObject *ans = as_text_generic(args, &glw, get_line_wrapper, history_row_cells, self->count, output, true, pagerhist_bidi_above, false);
+    PyObject *ans = as_text_generic(
+        args, &glw, get_line_wrapper, history_row_cells, self->count, output, true, pagerhist_bidi_above, historybuf_pagerhist_hyperlink_open(self), false);
     return ans;
 }
 

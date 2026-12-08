@@ -603,7 +603,44 @@
       {"screen": {"options": {"scrollback_pager_history_size": 2048}}, "ops": [["historybuf.pagerhist_write", "abကော"], ["historybuf.pagerhist_rewrap", 3], ["historybuf.pagerhist_as_text"]], "result": "abကော"},
       {"screen": {"options": {"scrollback_pager_history_size": 8}}, "ops": [["historybuf.pagerhist_write", "😼"], ["historybuf.pagerhist_as_text"]], "result": "😼"},
       {"ops": [["historybuf.pagerhist_write", "abcd"], ["historybuf.pagerhist_as_text"]], "result": "😼abcd"},
-      {"ops": [["historybuf.pagerhist_write", "e"], ["historybuf.pagerhist_as_text"]], "result": "abcde"}
+      {"ops": [["historybuf.pagerhist_write", "e"], ["historybuf.pagerhist_as_text"]], "result": "abcde"},
+      {"comment": "A hyperlink continues across the lines of the pager history and is closed in the line it ends in", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://x\\x1b\\\\aaaa\\x1b]8;;\\x1b\\\\bb\\r\\nc\\r\\nd\\r\\ne\\r\\n"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://x\u001b\\aaaa\r\u001b[m\u001b]8;;\u001b\\bb\r\n"},
+      {"comment": "and across a rewrap of the pager history", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://x\\x1b\\\\aaaa\\x1b]8;;\\x1b\\\\bb\\r\\nc\\r\\nd\\r\\n"},
+      {"ops": [["resize", 2, 5], ["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://x\u001b\\aaaa"},
+      {"input": "e\\r\\nf\\r\\ng\\r\\n"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://x\u001b\\aaaa\u001b[m\u001b]8;;\u001b\\bb\r\n\u001b[mc\r\n\u001b[md\r\n"},
+      {"comment": "Clearing the pager history forgets that it is to be rewrapped, what is written to it afterwards is at the current width", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "ops": [["draw", "aa"], ["carriage_return"], ["linefeed"], ["draw", "bb"], ["carriage_return"], ["linefeed"], ["draw", "cc"], ["carriage_return"], ["linefeed"], ["draw", "dd"], ["carriage_return"], ["linefeed"], ["historybuf.pagerhist_as_text"]], "result": "\u001b[maa\r\n"},
+      {"ops": [["resize", 2, 6], ["clear_scrollback"], ["draw", "ee"], ["carriage_return"], ["linefeed"], ["draw", "ff"], ["carriage_return"], ["linefeed"], ["draw", "gg"], ["carriage_return"], ["linefeed"], ["historybuf.pagerhist_as_text"]], "result": "\u001b[mdd\r\n"},
+      {"comment": "The hyperlink open at the end of the pager history follows the garbage collection of the hyperlink pool, which drops it as no cell has it and gives its id to the next hyperlink", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://A\\x1b\\\\aaaa\\x1b]8;;\\x1b\\\\\\r\\n\\x1b]8;;http://B\\x1b\\\\bb\\x1b]8;;\\x1b\\\\\\r\\nc\\r\\nd\\r\\n"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://A\u001b\\aaaa\r\n"},
+      {"ops": [["garbage_collect_hyperlink_pool"], ["hyperlinks_as_set"]], "result": [[":http://B", 1]], "input": "e\\r\\n"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://A\u001b\\aaaa\r\n\u001b[m\u001b]8;;http://B\u001b\\bb\u001b]8;;\u001b\\\r\n"},
+      {"comment": "and is closed by the next line without a hyperlink", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://A\\x1b\\\\aaaa\\x1b]8;;\\x1b\\\\\\r\\nb\\r\\nc\\r\\nd\\r\\n"},
+      {"ops": [["garbage_collect_hyperlink_pool"]], "input": "e\\r\\n"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://A\u001b\\aaaa\r\n\u001b[m\u001b]8;;\u001b\\b\r\n"},
+      {"comment": "and is continued by the next line when the garbage collection renumbers it", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://X\\x1b\\\\x\\x1b]8;;\\x1b\\\\\\r\\n\\x1b]8;;http://A\\x1b\\\\aaaaaa\\x1b]8;;\\x1b\\\\\\r\\nc\\r\\nd\\r\\n"},
+      {"ops": [["garbage_collect_hyperlink_pool"], ["hyperlinks_as_set"]], "result": [[":http://A", 1]], "input": "e\\r\\n"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]8;;http://X\u001b\\x\u001b]8;;\u001b\\\r\n\u001b[m\u001b]8;;http://A\u001b\\aaaa\r\u001b[maa\u001b]8;;\u001b\\\r\n"},
+      {"comment": "The output of a command that starts in the pager history closes the hyperlink left open at its end, as the lines after it have none", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]133;A\\a$ p\\r\\n\\x1b]133;C\\a\\x1b]8;;http://A\\x1b\\\\LINK\\x1b]8;;\\x1b\\\\\\r\\nb\\r\\nc\\r\\nd\\r\\ne"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]133;A\u001b\\$ p\r\n\u001b[m\u001b]133;C\u001b\\\u001b]8;;http://A\u001b\\LINK\r\n", "cmd_output": {"0": "b\nc\nd\ne"}, "cmd_output_ansi": {"0": "\u001b[m\u001b]8;;\u001b\\b\n\u001b[mc\n\u001b[md\n\u001b[me"}},
+      {"comment": "and when no output is found below the pager history, as the output is all in it", "ops": [["set_last_visited_prompt", 1]], "result": true, "cmd_output": {"2": ""}, "cmd_output_ansi": {"2": "\u001b]8;;\u001b\\"}},
+      {"comment": "and continues it, without opening it again, when the hyperlink continues on the oldest line", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]133;A\\a$ p\\r\\n\\x1b]133;C\\a\\x1b]8;;http://A\\x1b\\\\LINKxy\\x1b]8;;\\x1b\\\\\\r\\nb\\r\\nc\\r\\nd"},
+      {"ops": [["historybuf.pagerhist_as_text"]], "result": "\u001b[m\u001b]133;A\u001b\\$ p\r\n\u001b[m\u001b]133;C\u001b\\\u001b]8;;http://A\u001b\\LINK\r", "cmd_output_ansi": {"0": "\u001b[mxy\u001b]8;;\u001b\\\n\u001b[mb\n\u001b[mc\n\u001b[md"}}
+    ]},
+    {"name": "hyperlink_open_during_garbage_collection", "steps": [
+      {"comment": "The hyperlink the program has open follows the garbage collection of the hyperlink pool, which renumbers it as the hyperlink before it is dropped", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://X\\x1b\\\\x\\x1b]8;;\\x1b\\\\\\r\\n\\x1b]8;;http://A\\x1b\\\\a\\x1b[1;1H\\x1b[2K\\x1b[2;2H"},
+      {"ops": [["garbage_collect_hyperlink_pool"], ["hyperlinks_as_set"]], "result": [[":http://A", 1]], "input": "b"},
+      {"ops": [["hyperlink_at", 1, 1]], "result": "http://A"}
+    ]},
+    {"name": "hyperlink_open_with_no_cell_during_garbage_collection", "steps": [
+      {"comment": "The hyperlink the program has open is kept by the garbage collection of the hyperlink pool even when no cell has it yet", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://X\\x1b\\\\x\\x1b]8;;\\x1b\\\\\\x1b[2K\\x1b]8;;http://A\\x1b\\\\"},
+      {"ops": [["garbage_collect_hyperlink_pool"], ["hyperlinks_as_set"]], "result": [[":http://A", 1]], "input": "b"},
+      {"ops": [["hyperlink_at", 1, 0]], "result": "http://A"}
+    ]},
+    {"name": "hyperlink_ids_after_garbage_collection", "steps": [
+      {"comment": "The garbage collection of the hyperlink pool numbers the hyperlinks in the order of the history, then the screen", "screen": {"cols": 4, "lines": 2, "scrollback": 1}, "input": "\\x1b]8;;http://H\\x1b\\\\h\\x1b]8;;\\x1b\\\\\\r\\ny\\r\\n\\x1b]8;;http://S\\x1b\\\\s\\x1b]8;;\\x1b\\\\"},
+      {"ops": [["garbage_collect_hyperlink_pool"], ["hyperlinks_as_set"]], "result": [[":http://H", 1], [":http://S", 2]]}
     ]},
     {"name": "visibility_reports", "steps": [
       {"input": "\\x1b[?2033$p", "written": "\\x1b[?2033;2$y", "clear_callbacks": true},
@@ -1501,10 +1538,15 @@
     {"name": "historybuf_continued_after_wraparound", "steps": [
       {"comment": "Lines wrapped into the line below keep that in the history after it wraps around, as next_char_was_wrapped of their last cell", "screen": {"lines": 2, "scrollback": 4}, "input": "0000000\\r\\n1111111\\r\\n2222222\\r\\n3333333\\r\\n4444444\\r\\n5555555\\r\\n6666666\\r\\n", "state": {"historybuf.count": 4}, "cpu_cells": [[4, -4, {"next_char_was_wrapped": false}], [4, -3, {"next_char_was_wrapped": true}], [4, -2, {"next_char_was_wrapped": false}], [4, -1, {"next_char_was_wrapped": true}]], "lines": {"-4": "44", "-3": "55555", "-2": "55", "-1": "66666", "0": "66", "1": ""}}
     ]},
+    {"name": "style_lossy_gc_reuses_exact_styles", "steps": [
+      {"comment": "Four styles fill a table of five, three of them are used on screen and all four in the scrollback", "screen": {"cols": 4, "lines": 1, "scrollback": 4}, "ops": [["test_set_style_table_limit", 5]], "input": "\\x1b[38;2;16;0;0mx\\x1b[38;2;80;0;0mx\\x1b[38;2;144;0;0mx\\x1b[38;2;208;0;0mx\\r\\n\\x1b[38;2;16;0;0my\\x1b[38;2;80;0;0my\\x1b[38;2;144;0;0my\\x1b[m", "style_table": {"count": 5}},
+      {"comment": "A GC reducing color precision keeps the exact styles of scrollback cells that are also on screen, so the table cannot overflow, and reduces the others", "ops": [["test_gc_style_table", 2]], "style_table": {"count": 5}, "cells": [[0, 0, {"fg": "#100000"}], [1, 0, {"fg": "#500000"}], [2, 0, {"fg": "#900000"}], [0, -1, {"fg": "#100000"}], [1, -1, {"fg": "#500000"}], [2, -1, {"fg": "#900000"}], [3, -1, {"fg": "#e02020"}]]}
+    ]},
     {"name": "draw_combining_and_nul", "steps": [
       {"comment": "A full line leaves the cursor after its last cell", "screen": {"cols": 12}, "ops": [["draw", "aaaaaaaaaaaa"]], "cursor": {"x": 12, "y": 0}},
       {"comment": "A combining char drawn then is added to the last cell, without wrapping", "ops": [["draw", "̆"]], "lines": {"0": "aaaaaaaaaaaă"}, "cursor": {"x": 12, "y": 0}},
       {"comment": "NUL is not drawn", "screen": {"cols": 12}, "ops": [["draw", "\u0000"]], "lines": {"0": ""}, "cursor": {"x": 0, "y": 0}}
-    ]}
+    ]},
+  {"name": "erase_to_start_of_line_with_wrap_pending", "steps": [{"comment": "The cursor is past the last column when a wrap is pending, which must not make the erase reach the cells of another line", "screen": {"cols": 2, "lines": 2, "scrollback": 0}, "input": "ab\\r\\n\\xe4\\xb8\\x96\\r\\nxy", "cursor": {"x": 2, "y": 1}, "lines": {"0": "世", "1": "xy"}}, {"input": "\\x1b[1K", "lines": {"0": "世", "1": ""}, "cpu_cells": [[0, 0, {"text": "世", "mcd": {"width": 2}}], [1, 0, {"x": 1, "mcd": {"width": 2}}]]}]}
   ]
 }
