@@ -135,9 +135,13 @@ Detailed list of changes
   with :code:`launch --type=float-window`, :code:`--type=float-tab` and
   :code:`--type=float-os-window`. Floating windows can be moved and resized
   with the mouse, the keyboard and :ref:`kitten @ set-float-spec
-  <at-set-float-spec>`, shown and hidden as scratch pads, and have their own
-  borders and drop shadows, see :ref:`floats`. Docked windows are now placed
-  with :option:`launch --dock-spec`, the :code:`--dock-edge`,
+  <at-set-float-spec>`, shown and hidden as scratch pads, cascaded so that they
+  do not hide each other, cycled through with :ac:`next_float` and
+  :ac:`previous_float`, and have their own borders and drop shadows, see
+  :ref:`floats`. :ac:`focus_visible_window` and the other actions that select
+  windows visually show a list of windows when floating windows would cover the
+  window numbers, or windows would have no number. Docked windows are
+  now placed with :option:`launch --dock-spec`, the :code:`--dock-edge`,
   :code:`--dock-size` and :code:`--dock-skip-focus` options are deprecated
 
 - The confirmations and questions kitty asks, such as when closing a tab or OS
@@ -303,6 +307,10 @@ Detailed list of changes
 - Wayland: Fix programs that dragged data into kitty never being told the
   drop was successful
 
+- Wayland: Fix the shadow of the client side window decorations being left
+  behind on top of the window after maximizing it on some compositors such as
+  WSLg (:iss:`11074`)
+
 - X11: Fix programs that dragged data into kitty always being told it would be
   copied, even when it would be moved, and being told the drop succeeded when
   it failed or was rejected. Also tell programs that data dragged from kitty
@@ -441,6 +449,53 @@ Detailed list of changes
   dropping all environment variables that sort after an exported variable
   without a value, such as ``OLDPWD`` before the first ``cd``, so that
   ``PATH`` and ``VIRTUAL_ENV`` were not cloned
+
+- Preserve scrollback hyperlinks in ANSI exports when their opening sequence
+  has been cut from the pager history being exported
+
+- The escape codes to set the foreground, background, cursor and selection
+  colors (OSC 10, 11, 12, 17 and 19) now ignore a value that is not a color,
+  instead of resetting the color, as is done for the other color escape codes
+
+- The escape codes to reset colors (OSC 110, 111, 112, 117 and 119) no longer
+  reply to a ``?`` value with the color, they reset the color
+
+- Graphics protocol: Fix images with :ref:`indexed color data
+  <indexed_color_data>` not using the new foreground, background, cursor or
+  selection colors after they were reset by an escape code
+
+- OSC 21: Report the opacity of transparent background colors as it was set,
+  instead of after rounding it down to 8 bits, so that ``0.5`` is no longer
+  reported as ``0.4980``. An opacity of ``nan`` now means the opacity of the
+  background, as does any other value that is not a number
+
+- The color escape codes now accept only decimal numbers for color indices and
+  opacities, as specified, instead of the numbers accepted by Python, with
+  underscores, signs for indices, non-ASCII digits, ``inf`` and so on
+
+- OSC 21: Notify watchers, the tab bar and the window decorations about
+  changes to the background color, as is done for OSC 11
+
+- OSC 21: ``transparent_background_color8`` is now an unknown field, as
+  documented only seven transparent background colors are supported and the
+  eighth could be set but was never used
+
+- OSC 21: Preserve palette colors when a value contains only an opacity
+
+- Cursor trail: Animate the trail when the cursor moves to a different window
+  after kitty has been idle, instead of jumping straight to the new cursor
+
+- Cursor trail: Respect :opt:`cursor_trail_start_threshold` after switching
+  between tabs whose cursors are at the same position
+
+- Graphics protocol: Only delete temporary image files that are inside a
+  temporary directory, not in directories whose names merely start with the
+  name of one, such as :file:`/tmpdata`
+
+- Graphics protocol: Fix a program being able to hang kitty by transmitting an
+  image in shared memory whose name is that of a FIFO in the shared memory
+  directory, and on DragonFly BSD to read and remove files outside of it with
+  a name containing :file:`..`
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

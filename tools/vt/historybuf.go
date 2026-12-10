@@ -19,6 +19,9 @@ const history_segment_size = 2048
 type history_segment struct {
 	cells []Cell
 	attrs []LineAttrs
+	// For each line, all the cells of it from this index on are blank. Getting the cells of a line that can be modified
+	// sets it to the width of the line. Pushing a line only has to clear the cells that are not blank.
+	used []uint32
 }
 
 // A ring buffer of the lines that have scrolled off the top of the screen. A
@@ -65,15 +68,28 @@ func (self *HistoryBuf) segment_for(pos uint) (*history_segment, uint) {
 	for seg_num >= uint(len(self.segments)) {
 		self.segments = append(self.segments, history_segment{
 			cells: make([]Cell, self.xnum*history_segment_size), attrs: make([]LineAttrs, history_segment_size),
+			used: make([]uint32, history_segment_size),
 		})
 	}
 	return &self.segments[seg_num], pos % history_segment_size
 }
 
+// The cells of the line at buffer position pos, which the caller can modify
 func (self *HistoryBuf) cells_at(pos uint) []Cell {
+	s, i := self.segment_for(pos)
+	s.used[i] = uint32(self.xnum)
+	return s.cells[i*self.xnum : (i+1)*self.xnum]
+}
+
+// The cells of the line at buffer position pos, without marking them all as used. The caller can modify only the cells
+// that are not blank, and must leave them not blank, so that the cells after the used ones stay blank.
+func (self *HistoryBuf) cells_at_untracked(pos uint) []Cell {
 	s, i := self.segment_for(pos)
 	return s.cells[i*self.xnum : (i+1)*self.xnum]
 }
+
+// The cells of the line at buffer position pos, which the caller must not modify
+func (self *HistoryBuf) cells_at_readonly(pos uint) []Cell { return self.cells_at_untracked(pos) }
 
 func (self *HistoryBuf) attrs_at(pos uint) *LineAttrs {
 	s, i := self.segment_for(pos)
@@ -88,6 +104,11 @@ func (self *HistoryBuf) index_of(lnum uint) uint {
 	}
 	idx := self.count - 1 - min(self.count-1, lnum)
 	return (self.start_of_data + idx) % self.ynum
+}
+
+// A view of the line at buffer position pos that must not be modified
+func (self *HistoryBuf) line_at_readonly(pos uint) Line {
+	return Line{Cells: self.cells_at_readonly(pos), Attrs: *self.attrs_at(pos), text_cache: self.text_cache}
 }
 
 func (self *HistoryBuf) line_at(pos uint) Line {
@@ -163,16 +184,19 @@ func (self *HistoryBuf) push(line Line) {
 	self.num_pushed++
 	if self.count == self.ynum {
 		if self.pagerhist != nil {
-			self.pagerhist.push(self.line_at(self.start_of_data), self.Hyperlinks, self.neighbour_row_of_oldest_line)
+			self.pagerhist.push(self.line_at_readonly(self.start_of_data), self.Hyperlinks, self.neighbour_row_of_oldest_line)
 		}
 		self.start_of_data = (self.start_of_data + 1) % self.ynum
 	} else {
 		self.count++
 	}
-	dest := self.cells_at(pos)
+	seg, i := self.segment_for(pos)
+	dest := seg.cells[i*self.xnum : (i+1)*self.xnum]
 	n := copy(dest, line.Cells)
-	clear(dest[n:])
-	attrs := self.attrs_at(pos)
+	// the cells that the line replaces after the ones it has, which are blank, are cleared if they were not already
+	clear(dest[n:max(uint(n), uint(seg.used[i]))])
+	seg.used[i] = uint32(n)
+	attrs := &seg.attrs[i]
 	*attrs = line.Attrs
 	// the render data of the line is not stored, so it must be rendered if displayed
 	attrs.Set_has_dirty_text(1)
@@ -186,7 +210,7 @@ func (self *HistoryBuf) copy_from(src *HistoryBuf) {
 	self.count, self.num_pushed, self.start_of_data = src.count, uint64(src.count), src.start_of_data
 	self.segments = make([]history_segment, len(src.segments))
 	for i, s := range src.segments {
-		self.segments[i] = history_segment{cells: slices.Clone(s.cells), attrs: slices.Clone(s.attrs)}
+		self.segments[i] = history_segment{cells: slices.Clone(s.cells), attrs: slices.Clone(s.attrs), used: slices.Clone(s.used)}
 	}
 }
 
@@ -323,10 +347,11 @@ func (self *HistoryBuf) neighbour_row_of_oldest_line(dy int) ([]Cell, bool) {
 }
 
 // The cells of the line with line number lnum, counting from the newest. The row above the oldest line is the last
-// line written to the pager history, if there is one. Otherwise there is no such line and nil is returned.
+// line written to the pager history, if there is one. Otherwise there is no such line and nil is returned. The cells
+// must not be modified.
 func (self *HistoryBuf) row_cells(lnum uint) []Cell {
 	if lnum < self.count {
-		return self.Line(lnum).Cells
+		return self.cells_at_readonly(self.index_of(lnum))
 	}
 	if ph := self.pagerhist; lnum == self.count && ph != nil && uint(len(ph.last_line)) == self.xnum {
 		return ph.last_line

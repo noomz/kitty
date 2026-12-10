@@ -233,15 +233,17 @@ search:
 	// technically only need to nuke partial multichar cells but since we dont
 	// know what the shell will do in terms of clearing, best to be safe and
 	// nuke all
-	for row := uint(y); row < lb.ynum; row++ {
-		for x, c := range lb.cells_for_line(row) {
-			if c.W2.Is_multicell() != 0 && c.W1.Scale() > 1 {
-				nuke_multicell_char_in_linebuf(lb, uint(x), row, true)
-			}
-		}
+	// The chars can extend into the history, which is why this is not done on the linebuf alone.
+	if self.multiline_chars_used {
+		func() {
+			orig := self.linebuf
+			self.linebuf = lb
+			defer func() { self.linebuf = orig }()
+			self.nuke_multiline_char_intersecting_with(0, self.columns, uint(y), lb.ynum, true)
+		}()
 	}
 	for ; y < int(lb.ynum); y++ {
-		prompt_copy.SetLine(num_of_prompt_lines, lb.Line(uint(y)))
+		prompt_copy.set_line(num_of_prompt_lines, lb.Line(uint(y)))
 		num_of_prompt_lines++
 		lb.ClearLine(uint(y), false)
 		if y <= int(self.Cursor.Y) {

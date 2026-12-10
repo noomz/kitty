@@ -625,6 +625,30 @@ class TestScreen(BaseTest):
                 self.assertTrue(s.pause_rendering(False))
                 self.ae(lines(s), ['XXXX', '', ''], msg)
 
+    def test_cursor_trail_after_switching_tabs(self):
+        from kitty.fast_data_types import simulate_cursor_trail_tab_switch
+        from kitty.options.utils import cursor_blink_interval, cursor_trail_start_threshold
+
+        command_start = b'\x1b]133;C\x1b\\'
+        command_end = b'\x1b]133;D;0\x1b\\'
+        for new_col, move_col, threshold, shell_marks, switch_moves, cursor_moves in (
+            (6, 7, '2', b'', False, False),
+            (7, 8, '2', b'', True, False),
+            (6, 9, '2 prompt', command_start, False, False),
+            (6, 9, '2 prompt', command_start + command_end, False, True),
+        ):
+            with self.subTest(new_col=new_col, move_col=move_col, threshold=threshold, shell_marks=shell_marks):
+                opts = {
+                    'cursor_trail': 1,
+                    'cursor_blink_interval': cursor_blink_interval('0'),
+                    'cursor_trail_start_threshold': cursor_trail_start_threshold(threshold),
+                }
+                before = self.create_screen(cols=20, lines=10, options=opts)
+                after = self.create_screen(cols=20, lines=10, options=opts)
+                parse_bytes(before, b'\x1b[6;6H')
+                parse_bytes(after, shell_marks + f'\x1b[6;{new_col}H'.encode())
+                self.ae(simulate_cursor_trail_tab_switch(before, after, move_col), (switch_moves, cursor_moves, cursor_moves))
+
     def test_selection_uses_rendered_scroll_state(self):
         # A selection rendered during a pause must match the frozen frame even
         # though output has moved the live view
@@ -916,6 +940,20 @@ class TestScreen(BaseTest):
                     rows = range(first_row, first_row + len(expected_ids))
                     self.ae([replay.line(y).hyperlink_ids()[0] for y in rows], expected_ids)
             self.assertNotIn('\x1b', as_text(s, add_history=True))
+
+    def test_truncated_pager_history_hyperlink_export(self):
+        from kitty.window import as_text, cmd_output
+
+        opening, closing = '\x1b]8;;http://A\x1b\\', '\x1b]8;;\x1b\\'
+        s = self.create_screen(cols=4, lines=2, scrollback=2, options={'scrollback_pager_history_size': 24})
+        parse_bytes(s, f'\x1b]133;A\x07$ p\r\n\x1b]133;C\x07{opening}aaaa\r\nbbbb\r\ncccc\r\ndddd\r\neeee{closing}\r\np\r\nq'.encode())
+        self.ae(s.historybuf.pagerhist_as_text(), 'aaaa\r\n\x1b[mbbbb\r\n\x1b[mcccc\r\n')
+        for name, output in (('scrollback', as_text(s, as_ansi=True, add_history=True)), ('command', cmd_output(s, as_ansi=True))):
+            with self.subTest(export=name):
+                replay = self.create_screen(cols=4, lines=7)
+                parse_bytes(replay, output.replace('\n', '\r\n').encode())
+                self.ae([str(replay.line(y)) for y in range(3, 7)], ['dddd', 'eeee', 'p', 'q'])
+                self.ae([replay.line(y).hyperlink_ids()[0] for y in range(3, 7)], [1, 1, 0, 0])
 
     def test_wrapping_serialization(self):
         from kitty.window import as_text
@@ -1445,6 +1483,44 @@ class TestScreen(BaseTest):
             parse_bytes(s, b'\x1b]21;' + ';'.join(f'{k}={v}' for k, v in send.items()).encode() + b'\a')
             self.ae(s.callbacks.color_control_responses, [expected] if expected else [])
 
+        # whether colors are changed, for the screen to be redrawn
+        from kitty.window import color_control
+
+        for payload, changed in {
+            'foreground=red': True,
+            'cursor=': True,
+            'foreground': True,
+            '1=red': True,
+            '20=': True,
+            '1': True,
+            'transparent_background_color1=red': True,
+            'transparent_background_color1': True,
+            'foreground=?': False,
+            '1=?': False,
+            'foreground=nonsense': False,
+            '1=nonsense': False,
+            'foreground=': False,
+            'transparent_background_color1=?': False,
+            'transparent_background_color1=nonsense': False,
+            'nonsense=red': False,
+        }.items():
+            self.ae(color_control(ColorProfile(), 21, payload)[1], changed, payload)
+
+        # numbers of any length are handled, the ones too large ignored, as in Go
+        from kitty.fast_data_types import base64_encode
+        from kitty.window import color_table_control
+
+        huge, padded = '1' * 5000, '0' * 5000 + '5'
+        cp = ColorProfile()
+        responses: list[str] = []
+        self.assertFalse(color_table_control(cp, 4, f'{huge};red;{padded};?', responses))
+        self.ae(responses, ['4;5;rgb:cbcb/1e1e/d1d1'])
+        self.assertTrue(color_table_control(cp, 104, f'{huge};{padded}', responses))
+        self.ae(
+            color_control(cp, 21, f'{huge}=?;{padded}=?;transparent_background_color{padded[:-1]}1=?')[0],
+            f'21;unknown={base64_encode(huge).decode()};{padded}=rgb:cb/1e/d1;transparent_background_color{padded[:-1]}1=',
+        )
+
         # Unknown fields must be reported with their name base64 encoded, not echoed back
         # verbatim, to prevent using this escape code to emit arbitrary printable ASCII text
         q(
@@ -1472,9 +1548,9 @@ class TestScreen(BaseTest):
         q({'transparent_background_color9': '?'}, {'unknown': ['transparent_background_color9']})
         q({'transparent_background_color2': '?'}, {'transparent_background_color2': ''})
         q({'transparent_background_color2': 'red@0.5'})
-        q({'transparent_background_color2': '?'}, {'transparent_background_color2': (Color(255, 0, 0), 126)})
+        q({'transparent_background_color2': '?'}, {'transparent_background_color2': (Color(255, 0, 0), 0.5)})
         q({'transparent_background_color2': '#ffffff@-1'})
-        q({'transparent_background_color2': '?'}, {'transparent_background_color2': (Color(255, 255, 255), 255)})
+        q({'transparent_background_color2': '?'}, {'transparent_background_color2': (Color(255, 255, 255), 1.0)})
         opts.color114 = Color(1, 1, 4)
         s.color_profile.reload_from_opts(opts)
         self.assertTrue(s.color_profile.palette_color_is_generated(213))
@@ -1583,17 +1659,17 @@ class TestScreen(BaseTest):
 
         # transparent background colors
         theme(dark, tbc=((Color(1, 2, 3), 0.5),))
-        self.ae(cp.get_transparent_background_color(0), Color(1, 2, 3, 127))
+        self.ae(cp.get_transparent_background_color(0), (Color(1, 2, 3), 0.5))
         osc21(transparent_background_color1='#ff0000@0.5')
         theme(light, tbc=((Color(3, 2, 1), 0.5),))
-        self.ae(cp.get_transparent_background_color(0), Color(255, 0, 0, 127))
+        self.ae(cp.get_transparent_background_color(0), (Color(255, 0, 0), 0.5))
         theme({}, COLOR_LAYER_WINDOW, tbc=((Color(4, 4, 4), 1.0),))
         parse_bytes(s, b'\x1b]21;transparent_background_color1\a')
-        self.ae(cp.get_transparent_background_color(0), Color(4, 4, 4, 255))
+        self.ae(cp.get_transparent_background_color(0), (Color(4, 4, 4), 1.0))
         theme(dark, tbc=((Color(1, 2, 3), 0.5),))
-        self.ae(cp.get_transparent_background_color(0), Color(4, 4, 4, 255))
+        self.ae(cp.get_transparent_background_color(0), (Color(4, 4, 4), 1.0))
         theme({}, tbc=((Color(1, 2, 3), 0.5),), clear=True)
-        self.ae(cp.get_transparent_background_color(0), Color(1, 2, 3, 127))
+        self.ae(cp.get_transparent_background_color(0), (Color(1, 2, 3), 0.5))
 
         # generated palette colors
         opts = self.set_options({'palette_generate': 'semantic'})

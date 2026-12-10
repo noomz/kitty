@@ -13,9 +13,11 @@ var _ = fmt.Print
 func (self *Screen) index_up(top, bottom uint, add_to_history bool) {
 	self.nuke_multiline_chars_torn_by_scroll(top, bottom, true, add_to_history)
 	self.linebuf.Index(top, bottom)
+	self.index_graphics(-1, add_to_history, top, bottom)
 	if add_to_history {
-		// the line that was at top is now at bottom
-		self.historybuf.push(self.linebuf.Line(bottom))
+		// the line that was at top is now at bottom, only the cells that are not blank are copied
+		lb := self.linebuf
+		self.historybuf.push(Line{Attrs: lb.attrs[bottom], Cells: lb.cells_for_line_readonly(bottom)[:lb.used_cells(bottom)], text_cache: lb.text_cache})
 		// Keep a scrolled back viewport anchored on the same content
 		if self.scrolled_by > 0 && self.scrolled_by < self.historybuf.Count() {
 			self.scrolled_by++
@@ -30,6 +32,7 @@ func (self *Screen) index_up(top, bottom uint, add_to_history bool) {
 
 func (self *Screen) index_down(top, bottom uint, scroll_history bool) {
 	self.linebuf.ReverseIndex(top, bottom)
+	self.index_graphics(1, scroll_history, top, bottom)
 	self.last_visited_prompt_index(top, bottom, false, scroll_history)
 	self.index_selection(false, top, bottom, scroll_history)
 	self.linebuf.ClearLine(top, true)
@@ -89,7 +92,7 @@ func (self *Screen) reverse_scroll(count uint, fill_from_scrollback bool) {
 		}
 		self.index_down(top, bottom, copied)
 		if copied {
-			self.main_linebuf.SetLine(0, popped)
+			self.main_linebuf.set_line(0, popped)
 		}
 	}
 }
@@ -185,6 +188,7 @@ func (self *Screen) EraseInDisplay(how uint, private bool) {
 		fallthrough
 	case 2, 3:
 		self.clear_extra_cursors()
+		self.grman.clear(how == 3)
 		a, b = 0, self.lines
 	default:
 		return
@@ -381,7 +385,10 @@ func (self *Screen) RepeatCharacter(count uint) {
 	}
 	// matches CSI_REP_MAX_REPETITIONS in kitty/screen.h
 	count = min(count, 65535)
-	buf := make([]rune, min(count, 64))
+	if self.repeat_buf == nil {
+		self.repeat_buf = new([64]rune)
+	}
+	buf := self.repeat_buf[:min(count, uint(len(self.repeat_buf)))]
 	for i := range buf {
 		buf[i] = self.last_graphic_char
 	}

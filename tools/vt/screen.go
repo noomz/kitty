@@ -70,12 +70,16 @@ type Screen struct {
 	// zero the reports give a size of zero.
 	CellWidth, CellHeight uint
 	last_visited_prompt   last_visited_prompt_state
+	// The images placed on the main and alternate screens, grman is the one of the screen in use
+	main_grman, alt_grman, grman *graphics_manager
+	// What the program may have the terminal read when it transmits images in files, by default everything
+	ImageFilePolicy ImageFilePolicy
 	// Whether any multiline chars (scale > 1) were drawn since the last reset
 	multiline_chars_used bool
 	selections           selections_state
 	// The ranges of the cells of the URL or hyperlink under the mouse
 	url_ranges selections_state
-	// The colors changed by the program, see ColorProfile
+	// The configured colors and the colors changed by the program, see ColorProfile
 	ColorProfile ColorProfile
 	// The characters, other than letters and digits, that are part of words when selecting by word
 	SelectByWordCharacters, SelectByWordCharactersForward string
@@ -87,6 +91,10 @@ type Screen struct {
 	IsDirty bool
 	// Text cache indices of tab cells by the number of cells they cover
 	tab_cache [16]uint32
+	// The text of a cell, to avoid allocating it when drawing combining chars
+	text_scratch []rune
+	// The char repeated by RepeatCharacter, so that it does not allocate
+	repeat_buf *[64]rune
 }
 
 func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
@@ -99,12 +107,14 @@ func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
 	if err != nil {
 		return nil, err
 	}
-	ans := &Screen{columns: columns, lines: lines, text_cache: tc, historybuf: hb, Hyperlinks: NewHyperlinkPool()}
+	ans := &Screen{columns: columns, lines: lines, text_cache: tc, historybuf: hb, Hyperlinks: NewHyperlinkPool(), ColorProfile: NewColorProfile()}
 	ans.Hyperlinks.Collect = ans.garbage_collect_hyperlink_pool
 	hb.Hyperlinks = ans.Hyperlinks
 	ans.main_linebuf = NewLineBuf(columns, lines, tc)
 	ans.alt_linebuf = NewLineBuf(columns, lines, tc)
 	ans.linebuf = ans.main_linebuf
+	ans.main_grman, ans.alt_grman = new_graphics_manager(&ans.ImageFilePolicy), new_graphics_manager(&ans.ImageFilePolicy)
+	ans.grman = ans.main_grman
 	ans.main_tabstops, ans.alt_tabstops = make([]bool, columns), make([]bool, columns)
 	ans.tabstops = ans.main_tabstops
 	ans.key_encoding_flags = &ans.main_key_encoding_flags
@@ -145,6 +155,8 @@ func (self *Screen) reset_state(is_hard_reset bool) {
 		self.main_linebuf.Clear()
 		self.alt_linebuf.Clear()
 		self.historybuf.Clear()
+		self.main_grman.clear(false) // dont delete images in scrollback
+		self.alt_grman.clear(true)
 		self.Hyperlinks.Clear()
 	}
 	self.Modes = ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}
@@ -401,6 +413,7 @@ func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 	if to_alt {
 		if clear_alt_screen {
 			self.alt_linebuf.Clear()
+			self.alt_grman.clear(true)
 		}
 		if save_cursor {
 			self.SaveCursor()
@@ -411,6 +424,7 @@ func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 		self.linebuf = self.alt_linebuf
 		self.tabstops = self.alt_tabstops
 		self.key_encoding_flags = &self.alt_key_encoding_flags
+		self.grman = self.alt_grman
 		self.CursorPosition(1, 1)
 		self.Cursor = Cursor{}
 	} else {
@@ -421,6 +435,7 @@ func (self *Screen) toggle_screen_buffer(save_cursor, clear_alt_screen bool) {
 		if save_cursor {
 			self.RestoreCursor()
 		}
+		self.grman = self.main_grman
 	}
 	self.HistoryScroll(SCROLL_FULL, false)
 	self.IsDirty = true

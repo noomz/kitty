@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kovidgoyal/kitty/tools/utils/style"
 	"github.com/kovidgoyal/kitty/tools/wcswidth"
 )
 
@@ -41,7 +42,7 @@ type test_host struct {
 	num_of_resize_events int
 	// what the host of kitty does with the callbacks that need it
 	titlebuf, printbuf, program_status_reports, activation_token_requests []string
-	iconbuf, colorbuf                                                     string
+	iconbuf                                                               string
 	notifications                                                         [][]any
 }
 
@@ -61,11 +62,6 @@ func (h *test_host) SetTitle(title []byte) {
 	h.titlebuf = append(h.titlebuf, sanitize_title(string(title)))
 }
 func (h *test_host) SetIcon(icon []byte) { h.iconbuf += string(icon) }
-func (h *test_host) SetDynamicColor(code uint, data []byte) {
-	if code != 22 { // the pointer shape
-		h.colorbuf += string(data)
-	}
-}
 func (h *test_host) DesktopNotify(code uint, data []byte) {
 	h.notifications = append(h.notifications, []any{float64(code), string(data)})
 }
@@ -137,7 +133,7 @@ func (h *test_host) SetMode(mode uint, private bool) {
 func (h *test_host) clear() {
 	h.da1, h.cc_buf, h.num_of_resize_events = nil, nil, 0
 	h.titlebuf, h.printbuf, h.program_status_reports, h.activation_token_requests = nil, nil, nil, nil
-	h.iconbuf, h.colorbuf, h.notifications = "", "", nil
+	h.iconbuf, h.notifications = "", nil
 }
 
 type screen_test_state struct {
@@ -165,11 +161,15 @@ type screen_spec struct {
 	Lines      *uint `json:"lines"`
 	Scrollback *uint `json:"scrollback"`
 	Options    *struct {
-		Scrollback_fill_enlarged_window *bool   `json:"scrollback_fill_enlarged_window"`
-		Scrollback_pager_history_size   *uint   `json:"scrollback_pager_history_size"`
-		Force_ltr                       *bool   `json:"force_ltr"`
-		Clipboard_control               *string `json:"clipboard_control"`
+		Scrollback_fill_enlarged_window *bool    `json:"scrollback_fill_enlarged_window"`
+		Scrollback_pager_history_size   *uint    `json:"scrollback_pager_history_size"`
+		Force_ltr                       *bool    `json:"force_ltr"`
+		Clipboard_control               *string  `json:"clipboard_control"`
+		Background_opacity              *float32 `json:"background_opacity"`
+		Palette_generate                *string  `json:"palette_generate"`
 	} `json:"options"`
+	// The colors configured by the user, by the names of the options of kitty, as color specifications
+	Colors map[string]string `json:"colors"`
 }
 
 // The spec with the values that are given in other, which can be nil, replacing its own
@@ -179,6 +179,9 @@ func (self screen_spec) overridden_by(other *screen_spec) screen_spec {
 	}
 	self.Cols, self.Lines, self.Scrollback = cmp.Or(other.Cols, self.Cols), cmp.Or(other.Lines, self.Lines), cmp.Or(other.Scrollback, self.Scrollback)
 	self.Options = cmp.Or(other.Options, self.Options)
+	if other.Colors != nil {
+		self.Colors = other.Colors
+	}
 	return self
 }
 
@@ -334,25 +337,37 @@ type screen_test_step struct {
 	Ops     []test_op       `json:"ops"`
 	Result  json.RawMessage `json:"result"`
 	Input   *string         `json:"input"`
+	// The keys and payload of a graphics command, which are an alternative to the input
+	Graphics *string `json:"graphics"`
+	Payload  *string `json:"payload"`
+	// The code of the response to a graphics command, null if there is none
+	Response_code json.RawMessage `json:"response_code"`
+	// The images by their client id or number, see check_image()
+	Images          map[string]json.RawMessage `json:"images"`
+	Numbered_images map[string]json.RawMessage `json:"numbered_images"`
+	// The number of images to draw, which is not available yet, so it is not checked, see run_shared_screen_test()
+	Layer_count *int `json:"layer_count"`
 	// The events of the parser, checked by the parser tests
-	Events          json.RawMessage      `json:"events"`
-	Lines           map[int]string       `json:"lines"`
-	Ansi            map[int]string       `json:"ansi"`
-	Visual_lines    map[uint]string      `json:"visual_lines"`
-	Cmd_output      map[int]string       `json:"cmd_output"`
-	Cmd_output_ansi map[int]string       `json:"cmd_output_ansi"`
-	Continued       map[uint]bool        `json:"continued"`
-	Hyperlink_ids   map[int][]uint16     `json:"hyperlink_ids"`
-	Selections      map[uint][]uint8     `json:"selections"`
-	Widths          map[int][]uint       `json:"widths"`
-	Wcswidth        map[string]int       `json:"wcswidth"`
-	Linebuf         *string              `json:"linebuf"`
-	History         *string              `json:"history"`
-	Cursor          *test_cursor         `json:"cursor"`
-	Cells           []test_cells         `json:"cells"`
-	Cpu_cells       []test_cpu_cells     `json:"cpu_cells"`
-	Multiline_chars string               `json:"multiline_chars"`
-	Written         *string              `json:"written"`
+	Events          json.RawMessage  `json:"events"`
+	Lines           map[int]string   `json:"lines"`
+	Ansi            map[int]string   `json:"ansi"`
+	Visual_lines    map[uint]string  `json:"visual_lines"`
+	Cmd_output      map[int]string   `json:"cmd_output"`
+	Cmd_output_ansi map[int]string   `json:"cmd_output_ansi"`
+	Continued       map[uint]bool    `json:"continued"`
+	Hyperlink_ids   map[int][]uint16 `json:"hyperlink_ids"`
+	Selections      map[uint][]uint8 `json:"selections"`
+	Widths          map[int][]uint   `json:"widths"`
+	Wcswidth        map[string]int   `json:"wcswidth"`
+	Linebuf         *string          `json:"linebuf"`
+	History         *string          `json:"history"`
+	Cursor          *test_cursor     `json:"cursor"`
+	Cells           []test_cells     `json:"cells"`
+	Cpu_cells       []test_cpu_cells `json:"cpu_cells"`
+	Multiline_chars string           `json:"multiline_chars"`
+	Written         *string          `json:"written"`
+	// The colors, by the names of kitty options, that the program running in the terminal currently sees, null for no color
+	Current_colors  map[string]*string   `json:"current_colors"`
 	Written_params  *test_written_params `json:"written_params"`
 	Clear_callbacks bool                 `json:"clear_callbacks"`
 	State           *struct {
@@ -362,6 +377,9 @@ type screen_test_step struct {
 		Margin_top       *uint `json:"margin_top"`
 		Margin_bottom    *uint `json:"margin_bottom"`
 		Scrolled_by      *uint `json:"scrolled_by"`
+		// The number of images, and the size in bytes of the data of their frames
+		Grman_image_count           *uint `json:"grman.image_count"`
+		Grman_disk_cache_total_size *uint `json:"grman.disk_cache.total_size"`
 	} `json:"state"`
 	Style_table *struct {
 		Count      *uint `json:"count"`
@@ -377,7 +395,6 @@ type screen_test_step struct {
 		Titlebuf                  *[]string       `json:"titlebuf"`
 		Printbuf                  *[]string       `json:"printbuf"`
 		Iconbuf                   *string         `json:"iconbuf"`
-		Colorbuf                  *string         `json:"colorbuf"`
 		Notifications             json.RawMessage `json:"notifications"`
 		Program_status_reports    *[]string       `json:"program_status_reports"`
 		Activation_token_requests *[]string       `json:"activation_token_requests"`
@@ -568,6 +585,8 @@ func (st *screen_test_state) run_op(op test_op) any {
 			s.Modes.DECCKM = op_arg[bool](t, op, 1)
 		case "cursor.bold":
 			s.Cursor.Style.Attrs.Set_bold(b2u8(op_arg[bool](t, op, 1)))
+		case "grman.storage_limit":
+			s.grman.storage_limit = uint64(op_arg[uint](t, op, 1))
 		default:
 			t.Fatalf("%s: unknown attribute to set: %s", st.msg, path)
 		}
@@ -605,7 +624,14 @@ func (st *screen_test_state) new_screen(spec screen_spec) {
 		if o.Clipboard_control != nil {
 			st.host.clipboard_control = *o.Clipboard_control
 		}
+		if o.Background_opacity != nil {
+			st.s.ColorProfile.BackgroundOpacity = *o.Background_opacity
+		}
+		if o.Palette_generate != nil {
+			st.s.ColorProfile.PaletteGeneration = parse_palette_generation(t, *o.Palette_generate)
+		}
 	}
+	st.configure_colors(spec.Colors)
 	st.s.historybuf.SetPagerHistorySize(pagerhist_size)
 	st.p = NewParser(st.host)
 }
@@ -680,6 +706,15 @@ func (st *screen_test_state) check_cpu_cell(x uint, y int, want *test_cpu_cell) 
 	}
 }
 
+// Check that the cells after the used ones of every line of the screen and history are blank
+func (st *screen_test_state) check_used_cells(when string) {
+	st.t.Helper()
+	// the message is only formatted on failure, as this runs after every op
+	check_used_cells(st.t, st.s.main_linebuf, st.msg, "main", when)
+	check_used_cells(st.t, st.s.alt_linebuf, st.msg, "alt", when)
+	check_used_history_cells(st.t, st.s.historybuf, st.msg, when)
+}
+
 func run_shared_screen_test(t *testing.T, test shared_test) {
 	t.Helper()
 	var test_spec screen_spec
@@ -699,16 +734,80 @@ func run_shared_screen_test(t *testing.T, test shared_test) {
 		var result any
 		for _, op := range step.Ops {
 			result = st.run_op(op)
+			st.check_used_cells("after op")
 		}
 		if step.Result != nil && !json_equal(t, result, step.Result) {
 			t.Errorf("%s: result is %v expected %s", msg, result, step.Result)
 		}
+		if step.Graphics != nil || step.Payload != nil {
+			if step.Graphics == nil || step.Input != nil {
+				t.Fatalf("%s: payload and input need a graphics command, and are alternatives", msg)
+			}
+			input := "\x1b_G" + *step.Graphics
+			if payload := unescape_bytes(t, deref_or(step.Payload, "")); len(payload) > 0 {
+				input += ";" + base64.StdEncoding.EncodeToString(payload)
+			}
+			// so that written is the response to the command
+			st.out.Reset()
+			st.host.clear()
+			st.p.Parse([]byte(input + "\x1b\\"))
+		}
 		if step.Input != nil {
 			st.p.Parse(unescape_bytes(t, *step.Input))
+			st.check_used_cells("after input")
 		}
 		st.check(step)
 		_ = s
 	}
+}
+
+// The dynamic colors, by the names of the options of kitty, in the colors of the spec of tests and the checks of colors
+var test_color_ids = map[string]dynamic_color_id{
+	"foreground": dc_default_fg, "background": dc_default_bg, "cursor": dc_cursor_color, "cursor_text_color": dc_cursor_text_color,
+	"selection_foreground": dc_highlight_fg, "selection_background": dc_highlight_bg, "visual_bell_color": dc_visual_bell_color,
+}
+
+// The name of palette colors is color and the index
+func palette_index_from_test_color_name(name string) (uint8, bool) {
+	if n, found := strings.CutPrefix(name, "color"); found {
+		if i, err := strconv.ParseUint(n, 10, 8); err == nil {
+			return uint8(i), true
+		}
+	}
+	return 0, false
+}
+
+// The PaletteGeneration for a value of the palette_generate option of kitty
+func parse_palette_generation(t *testing.T, name string) PaletteGeneration {
+	switch name {
+	case "fixed":
+		return PaletteGenerationFixed
+	case "legacy":
+		return PaletteGenerationLegacy
+	case "semantic":
+		return PaletteGenerationSemantic
+	}
+	t.Fatalf("unknown palette_generate: %s", name)
+	return PaletteGenerationFixed
+}
+
+// Configure the colors of the screen like the options of kitty in Python tests
+func (st *screen_test_state) configure_colors(colors map[string]string) {
+	t, cp := st.t, &st.s.ColorProfile
+	for name, spec := range colors {
+		c, err := style.ParseColor(spec)
+		if err != nil {
+			t.Fatalf("invalid color for %s: %s", name, spec)
+		}
+		if id, found := test_color_ids[name]; found {
+			*cp.Configured.get(id) = DynamicColor{Type: COLOR_IS_RGB, RGB: c.AsRGB()}
+		} else if i, found := palette_index_from_test_color_name(name); found {
+			cp.OrigColorTable[i] = c.AsRGB()
+		} else {
+			t.Fatalf("unknown color name: %s", name)
+		}
+	}
+	cp.Resolve()
 }
 
 func (st *screen_test_state) check(step screen_test_step) {
@@ -733,6 +832,32 @@ func (st *screen_test_state) check(step screen_test_step) {
 			t.Errorf("%s ansi %d: expected %q got %q", msg, y, text, got)
 		}
 	}
+	for name, expected := range step.Current_colors {
+		var rgb uint32
+		is_set := true
+		if id, found := test_color_ids[name]; found {
+			rgb, is_set = s.ColorProfile.resolve(id)
+		} else if i, found := palette_index_from_test_color_name(name); found {
+			rgb = s.ColorProfile.PaletteColor(i)
+		} else {
+			t.Fatalf("%s: unknown color name: %s", msg, name)
+		}
+		var got *string
+		if is_set {
+			x := fmt.Sprintf("#%06x", rgb)
+			got = &x
+		}
+		if !(got == nil && expected == nil || got != nil && expected != nil && *got == *expected) {
+			str := func(c *string) string {
+				if c == nil {
+					return "null"
+				}
+				return *c
+			}
+			t.Errorf("%s current color %s: expected %s got %s", msg, name, str(expected), str(got))
+		}
+	}
+	st.check_graphics(step)
 	if step.Written != nil {
 		if got, want := st.out.String(), string(unescape_bytes(t, *step.Written)); got != want {
 			t.Errorf("%s written: expected %q got %q", msg, want, got)
@@ -778,9 +903,6 @@ func (st *screen_test_state) check(step screen_test_step) {
 		}
 		if c.Iconbuf != nil && *c.Iconbuf != h.iconbuf {
 			t.Errorf("%s callbacks iconbuf: expected %q got %q", msg, *c.Iconbuf, h.iconbuf)
-		}
-		if c.Colorbuf != nil && *c.Colorbuf != h.colorbuf {
-			t.Errorf("%s callbacks colorbuf: expected %q got %q", msg, *c.Colorbuf, h.colorbuf)
 		}
 	}
 	if step.Clear_callbacks {
@@ -900,6 +1022,8 @@ func (st *screen_test_state) check(step screen_test_step) {
 		check("margin_top", want.Margin_top, s.margin_top)
 		check("margin_bottom", want.Margin_bottom, s.margin_bottom)
 		check("scrolled_by", want.Scrolled_by, s.scrolled_by)
+		check("grman.image_count", want.Grman_image_count, uint(s.grman.image_count()))
+		check("grman.disk_cache.total_size", want.Grman_disk_cache_total_size, uint(s.grman.stored_size()))
 		if want.Cursor_visible != nil && *want.Cursor_visible != s.Modes.DECTCEM {
 			t.Errorf("%s state cursor_visible: expected %v", msg, *want.Cursor_visible)
 		}
@@ -931,12 +1055,19 @@ func (st *screen_test_state) check(step screen_test_step) {
 }
 
 func TestSharedScreenTests(t *testing.T) {
-	for _, name := range []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json"} {
+	for _, name := range []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "graphics_tests.json"} {
 		for _, test := range load_shared_tests(t, name) {
 			if is_buffer_test(test) {
 				continue
 			}
-			t.Run(test.name, func(t *testing.T) { run_shared_screen_test(t, test) })
+			t.Run(test.name, func(t *testing.T) {
+				// with and without drawing runs of non-ASCII text in batches, which must give the same results
+				defer func() { batched_non_ascii_draw = true }()
+				for _, batched := range []bool{true, false} {
+					batched_non_ascii_draw = batched
+					t.Run(fmt.Sprintf("batched_non_ascii_draw=%v", batched), func(t *testing.T) { run_shared_screen_test(t, test) })
+				}
+			})
 		}
 	}
 }

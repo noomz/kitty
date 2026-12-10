@@ -978,6 +978,14 @@ cursor_needs_render(Window *w) {
     return memcmp(&w->render_data.screen->last_rendered.cursor, &w->render_data.screen->cursor_render_info, sizeof(CursorRenderInfo)) != 0;
 }
 
+static void
+carry_cursor_trail_to_tab(CursorTrail *dest, const CursorTrail *src) {
+    // The trail follows the cursor into the newly active tab, and is rendered
+    // so that it animates to the cursor there
+    *dest = *src;
+    dest->needs_render = true;
+}
+
 static bool
 collect_cursor_info(CursorRenderInfo *ans, Window *w, monotonic_t now, OSWindow *os_window) {
     WindowRenderData *rd = &w->render_data;
@@ -1184,9 +1192,7 @@ prepare_to_render_os_window(
                 if (global_state.ime_used && os_window->is_focused) sync_ime_position_with_cursor(os_window, w);
                 if (OPT(cursor_trail)) {
                     if (os_window->last_active_tab != os_window->active_tab && os_window->last_active_tab < os_window->num_tabs) {
-                        tab->cursor_trail = os_window->tabs[os_window->last_active_tab].cursor_trail;
-                        tab->cursor_trail.needs_render = true;
-                        tab->cursor_trail.updated_at = now;
+                        carry_cursor_trail_to_tab(&tab->cursor_trail, &os_window->tabs[os_window->last_active_tab].cursor_trail);
                         os_window->cursor_blink_zero_time = now;
                     }
                     bool was_rendering = tab->cursor_trail.needs_render;
@@ -2913,9 +2919,39 @@ is_render_in_progress(PyObject *self UNUSED, PyObject *args UNUSED) {
     Py_RETURN_FALSE;
 }
 
+static PyObject *
+simulate_cursor_trail_tab_switch(PyObject *self UNUSED, PyObject *args) {
+    Screen *before, *after;
+    unsigned int column;
+    if (!PyArg_ParseTuple(args, "O!O!I", &Screen_Type, &before, &Screen_Type, &after, &column)) return NULL;
+    OSWindow os_window = {.viewport_width = 800, .viewport_height = 600, .is_focused = true};
+    Window old_window = {.id = 1, .render_data = {.screen = before}};
+    Window new_window = {.id = 2, .render_data = {.screen = after}};
+    CursorTrail old_tab_trail = {0}, trail;
+    monotonic_t now = monotonic() + s_to_monotonic_t(1);
+    collect_cursor_info(&before->cursor_render_info, &old_window, now, &os_window);
+    update_cursor_trail(&old_tab_trail, &old_window, now, &os_window);
+
+    now += s_to_monotonic_t(1);
+    carry_cursor_trail_to_tab(&trail, &old_tab_trail);
+    collect_cursor_info(&after->cursor_render_info, &new_window, now, &os_window);
+    update_cursor_trail(&trail, &new_window, now, &os_window);
+    const bool moved_on_switch = trail.target_updated;
+
+    now += s_to_monotonic_t(1);
+    update_cursor_trail(&trail, &new_window, now, &os_window);
+    after->parsing_at = now;
+    screen_cursor_position(after, after->cursor->y + 1, column);
+    now += ms_to_monotonic_t(16);
+    collect_cursor_info(&after->cursor_render_info, &new_window, now, &os_window);
+    update_cursor_trail(&trail, &new_window, now, &os_window);
+    return PyTuple_Pack(3, moved_on_switch ? Py_True : Py_False, trail.target_updated ? Py_True : Py_False, trail.needs_render ? Py_True : Py_False);
+}
+
 static PyMethodDef module_methods[] = {
     METHODB(safe_pipe, METH_VARARGS),
     METHODB(is_render_in_progress, METH_NOARGS),
+    METHODB(simulate_cursor_trail_tab_switch, METH_VARARGS),
     {"add_timer", (PyCFunction)add_python_timer, METH_VARARGS, ""},
     {"remove_timer", (PyCFunction)remove_python_timer, METH_VARARGS, ""},
     METHODB(monitor_pid, METH_VARARGS),
