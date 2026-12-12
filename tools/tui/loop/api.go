@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -253,6 +254,21 @@ func (self *Loop) DetailedMouseEvents() *Loop {
 
 func DetailedMouseEvents(self *Loop) {
 	self.terminal_options.detailed_mouse_events = true
+}
+
+// Have key events reported with the serials of the events, in
+// KeyEvent.Serial, in addition to the keyboard mode in
+// use. Only events reported as escape codes have them, so this is useful only
+// with keyboard modes that report all keys as escape codes, such as the
+// default one. Has an effect only if the terminal supports it, otherwise
+// KeyEvent.Serial is zero.
+func (self *Loop) ReportKeySerials() *Loop {
+	self.terminal_options.report_key_serials = true
+	return self
+}
+
+func ReportKeySerials(self *Loop) {
+	self.terminal_options.report_key_serials = true
 }
 
 func NoMouseTracking(self *Loop) {
@@ -965,19 +981,34 @@ func (self *Loop) QuerySmoothScrolling() {
 // positions. Replies to other queries, such as QuerySmoothScrollRegion(), and
 // from terminals that support only scrolling by amounts, return false.
 func IsSmoothScrollQueryResponse(raw []byte) bool {
+	return is_smooth_scroll_feature_reply(raw, "e=s", "P=0")
+}
+
+// Query the terminal for support for horizontally scrolling smooth scroll
+// regions, see QuerySmoothScrolling() and
+// IsHorizontalSmoothScrollQueryResponse()
+func (self *Loop) QueryHorizontalSmoothScrolling() {
+	self.write_smooth_scroll_command("a=q:e=d:o=h")
+}
+
+// Whether the OSC escape code is a reply to QueryHorizontalSmoothScrolling()
+// from a terminal that supports horizontally scrolling regions
+func IsHorizontalSmoothScrollQueryResponse(raw []byte) bool {
+	return is_smooth_scroll_feature_reply(raw, "e=d", "o=h")
+}
+
+// Whether the OSC escape code is a reply to a feature query with all the keys
+func is_smooth_scroll_feature_reply(raw []byte, keys ...string) bool {
 	prefix := fmt.Appendf(nil, "%d;a=q:", SMOOTH_SCROLL_CODE)
 	if !bytes.HasPrefix(raw, prefix) {
 		return false
 	}
 	// Keys in the reply can be in any order
-	has_action, has_position := false, false
+	found := 0
 	for _, kv := range bytes.Split(raw[len(prefix):], []byte{':'}) {
-		switch string(kv) {
-		case "e=s":
-			has_action = true
-		case "P=0":
-			has_position = true
+		if slices.Contains(keys, string(kv)) {
+			found++
 		}
 	}
-	return has_action && has_position
+	return found == len(keys)
 }

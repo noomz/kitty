@@ -125,6 +125,16 @@ Detailed list of changes
 1.0.0 [future]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- A new escape code :doc:`protocol <open-url-protocol>` for programs to ask
+  kitty to open URLs, exactly as if the user clicked on a hyperlink, respecting
+  :opt:`allow_hyperlinks` and the other settings for opening URLs, and working
+  over SSH. URLs are only opened in response to a key press or click by the
+  user, identified by the serials of events, which the keyboard protocol can now
+  also :ref:`report <report_serials>`
+
+- Keyboard protocol: When querying the progressive enhancement flags, report
+  only the flags kitty supports
+
 - New rendering engine: kitty now renders with **Metal** on macOS and
   **Vulkan** on Linux and BSD, falling back to OpenGL and, on systems with no
   usable GPU such as virtual machines, to CPU rendering. Use the new
@@ -240,13 +250,26 @@ Detailed list of changes
 
 - Fix a crash when pressing a key immediately after clicking a hyperlink that
   opens an overlay window (:iss:`10953`) and rare crashes when mappings,
-  watchers or bell handlers create or resize windows
+  watchers, bell handlers or custom tab bars create or resize windows
+
+- Fix a crash when a soft reset of the terminal causes a watcher to shrink the
+  window, leaving the cursor below the bottom of the screen (:iss:`11083`)
 
 - Fix selections jumping to other text when only part of the screen scrolls
   (:iss:`10930`)
 
 - Fix visual window selection failing when the only eligible window has no
   character in :opt:`visual_window_select_characters`
+
+- Fix clipboard writes being lost when permission is granted before all the
+  data has been received
+
+- Close the clipboard write permission dialog when its write request is
+  abandoned, for example, because the program started a new write request or
+  sent invalid data
+
+- Remove control codes from the program name shown in the OSC 5522 clipboard
+  permission dialog, to prevent programs from spoofing the dialog
 
 - OpenGL: Report the error and exit cleanly instead of crashing when the
   driver fails to map a GPU buffer, for example when it is out of memory
@@ -271,6 +294,10 @@ Detailed list of changes
 
 - :doc:`launch <launch>`: Fix the :code:`app-id` and :code:`name` settings in
   :option:`launch --os-panel` being ignored for desktop panels (:iss:`10959`)
+
+- :doc:`transfer kitten </kittens/transfer>`: Fix a hang when sending only
+  directories or when the receiver rejects all files before data transfer starts
+  (:pull:`11088`)
 
 - :doc:`transfer kitten </kittens/transfer>`: Fix receiving directory trees
   containing read-only directories, preserve directory modification times
@@ -499,6 +526,13 @@ Detailed list of changes
   image in shared memory whose name is that of a FIFO in the shared memory
   directory, and on DragonFly BSD to read and remove files outside of it with
   a name containing :file:`..`
+
+- macOS: A new option :opt:`confirm_quit_on_logout` to have kitty quit without
+  asking for confirmation when logging out, restarting or shutting down
+  (:iss:`11076`)
+
+- Fix ``~`` not being expanded in :ref:`include <include>` paths in the config
+  files of kittens, such as :file:`ssh.conf`
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

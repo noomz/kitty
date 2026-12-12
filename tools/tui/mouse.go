@@ -69,6 +69,9 @@ func (self *MouseSelection) IsActive() bool { return self.is_active }
 func (self *MouseSelection) Finish()        { self.is_active = false }
 func (self *MouseSelection) Clear()         { *self = MouseSelection{} }
 
+// Make a selection that is not empty active again, so that Update() moves its end
+func (self *MouseSelection) Resume() { self.is_active = !self.IsEmpty() }
+
 func (ms *MouseSelection) StartNewSelection(ev *loop.MouseEvent, line LinePos, min_y, max_y, cell_width, cell_height int) {
 	*ms = MouseSelection{cell_width: cell_width, cell_height: cell_height, min_y: min_y, max_y: max_y}
 	ms.start.line = line
@@ -237,7 +240,7 @@ func (c CellRegion) Contains(x, y int) bool { // 0-based
 
 type MouseState struct {
 	Cell, Pixel Point
-	Pressed     struct{ Left, Right, Middle, Fourth, Fifth, Sixth, Seventh bool }
+	Pressed     struct{ Left, Right, Middle, Fourth, Fifth, Sixth, Seventh, Eighth bool }
 
 	regions           []*CellRegion
 	region_id_map     map[string][]*CellRegion
@@ -410,6 +413,9 @@ func (m *MouseState) UpdateState(ev *loop.MouseEvent) (hovered_ids_changed bool)
 		}
 		if ev.Buttons&loop.SEVENTH_MOUSE_BUTTON != 0 {
 			m.Pressed.Seventh = pressed
+		}
+		if ev.Buttons&loop.EIGHTH_MOUSE_BUTTON != 0 {
+			m.Pressed.Eighth = pressed
 		}
 	}
 	return m.UpdateHoveredIds()

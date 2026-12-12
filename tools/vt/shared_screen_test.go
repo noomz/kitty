@@ -41,9 +41,9 @@ type test_host struct {
 	cc_buf               [][]any
 	num_of_resize_events int
 	// what the host of kitty does with the callbacks that need it
-	titlebuf, printbuf, program_status_reports, activation_token_requests []string
-	iconbuf                                                               string
-	notifications                                                         [][]any
+	titlebuf, printbuf, program_status_reports, activation_token_requests, open_url_requests []string
+	iconbuf                                                                                  string
+	notifications                                                                            [][]any
 }
 
 // as sanitize_title() in kitty/utils.py
@@ -70,6 +70,9 @@ func (h *test_host) ProgramStatusReport(data []byte) {
 }
 func (h *test_host) ActivationTokenRequest(data []byte) {
 	h.activation_token_requests = append(h.activation_token_requests, string(data))
+}
+func (h *test_host) OpenUrlRequest(data []byte) {
+	h.open_url_requests = append(h.open_url_requests, string(data))
 }
 
 // as replace_c0_codes_except_nl_space_tab() and process_remote_print() in kitty
@@ -132,7 +135,7 @@ func (h *test_host) SetMode(mode uint, private bool) {
 
 func (h *test_host) clear() {
 	h.da1, h.cc_buf, h.num_of_resize_events = nil, nil, 0
-	h.titlebuf, h.printbuf, h.program_status_reports, h.activation_token_requests = nil, nil, nil, nil
+	h.titlebuf, h.printbuf, h.program_status_reports, h.activation_token_requests, h.open_url_requests = nil, nil, nil, nil, nil
 	h.iconbuf, h.notifications = "", nil
 }
 
@@ -345,8 +348,9 @@ type screen_test_step struct {
 	// The images by their client id or number, see check_image()
 	Images          map[string]json.RawMessage `json:"images"`
 	Numbered_images map[string]json.RawMessage `json:"numbered_images"`
-	// The number of images to draw, which is not available yet, so it is not checked, see run_shared_screen_test()
-	Layer_count *int `json:"layer_count"`
+	// The number of images to draw for the screen as it is shown
+	Layer_count *int                         `json:"layer_count"`
+	Layers      []map[string]json.RawMessage `json:"layers"`
 	// The events of the parser, checked by the parser tests
 	Events          json.RawMessage  `json:"events"`
 	Lines           map[int]string   `json:"lines"`
@@ -398,6 +402,7 @@ type screen_test_step struct {
 		Notifications             json.RawMessage `json:"notifications"`
 		Program_status_reports    *[]string       `json:"program_status_reports"`
 		Activation_token_requests *[]string       `json:"activation_token_requests"`
+		Open_url_requests         *[]string       `json:"open_url_requests"`
 	} `json:"callbacks"`
 }
 
@@ -892,6 +897,7 @@ func (st *screen_test_state) check(step screen_test_step) {
 		strings_equal("printbuf", c.Printbuf, h.printbuf)
 		strings_equal("program_status_reports", c.Program_status_reports, h.program_status_reports)
 		strings_equal("activation_token_requests", c.Activation_token_requests, h.activation_token_requests)
+		strings_equal("open_url_requests", c.Open_url_requests, h.open_url_requests)
 		if c.Cc_buf != nil && !json_equal(t, h.cc_buf, c.Cc_buf) {
 			t.Errorf("%s callbacks cc_buf: expected %s got %v", msg, c.Cc_buf, h.cc_buf)
 		}

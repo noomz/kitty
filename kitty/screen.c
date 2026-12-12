@@ -47,6 +47,9 @@
 #include "vt-parser.h"
 #include "resize.h"
 #include "bidi.h"
+#include "cross-platform-random.h"
+
+static void init_reported_input_events(ReportedInputEvents *r);
 
 static const ScreenModes empty_modes = {0, .mDECAWM = true, .mDECTCEM = true, .mDECARM = true};
 
@@ -200,6 +203,7 @@ new_screen_object(PyTypeObject *type, PyObject *args, PyObject UNUSED *kwds) {
         init_tabstops(self->main_tabstops, self->columns);
         init_tabstops(self->alt_tabstops, self->columns);
         self->key_encoding_flags = self->main_key_encoding_flags;
+        init_reported_input_events(&self->reported_input);
         if (!init_overlay_line(self, self->columns, false)) {
             Py_CLEAR(self);
             return NULL;
@@ -317,8 +321,9 @@ void
 screen_soft_reset(Screen *self) {
     index_type x = self->cursor->x, y = self->cursor->y;
     do_screen_reset(self, false);
-    self->cursor->x = x;
-    self->cursor->y = y;
+    // The on_reset callback runs Python code that can resize the screen
+    self->cursor->x = MIN(x, self->columns - 1);
+    self->cursor->y = MIN(y, self->lines - 1);
 }
 
 void
@@ -4229,6 +4234,11 @@ write_to_child(Screen *self, const char *data, size_t sz) {
     return written;
 }
 
+bool
+screen_write_to_child(Screen *self, const char *data, size_t sz) {
+    return write_to_child(self, data, sz);
+}
+
 static void
 get_prefix_and_suffix_for_escape_code(unsigned char which, const char **prefix, const char **suffix) {
     *suffix = "\033\\";
@@ -4794,6 +4804,85 @@ screen_report_key_encoding_flags(Screen *self) {
     write_escape_code_to_child(self, ESC_CSI, buf);
 }
 
+// Serials of reported input events {{{
+
+// splitmix64, used only if secure random bytes are not available
+static uint64_t
+next_random(uint64_t *state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static void
+init_reported_input_events(ReportedInputEvents *r) {
+    zero_at_ptr(r);
+    if (!secure_random_bytes(&r->rng_state, sizeof(r->rng_state))) { r->rng_state = (uint64_t)monotonic() ^ (uint64_t)(uintptr_t)r; }
+    // Serials are from 1 to INT32_MAX
+    r->serial = 1 + (uint32_t)(next_random(&r->rng_state) % INT32_MAX);
+}
+
+// The serial of the next reported event, serials increase by random amounts
+// of at most 65536, wrapping around from INT32_MAX to 1, so that they repeat
+// only after more than 32768 events
+uint32_t
+screen_next_input_event_serial(Screen *self) {
+    ReportedInputEvents *r = &self->reported_input;
+    // Secure random increments, so that seeing some serials, for instance in a
+    // recording of the input of a program, does not help predict later ones
+    uint16_t step;
+    if (!secure_random_bytes(&step, sizeof(step))) step = (uint16_t)next_random(&r->rng_state);
+    const uint64_t next = (uint64_t)r->serial + 1u + step;
+    r->serial = (uint32_t)(next > INT32_MAX ? next - INT32_MAX : next);
+    return r->serial;
+}
+
+// Remembers the serial of a key or mouse button press or release reported to
+// the program, a real user input in the window, as the program can then refer
+// to it, see screen_consume_activation_serial()
+void
+screen_record_activation_serial(Screen *self, uint32_t serial) {
+    ReportedInputEvents *r = &self->reported_input;
+    const unsigned sz = arraysz(r->activations);
+    if (r->num_activations == sz) {
+        // forget the oldest
+        r->activations_start = (r->activations_start + 1) % sz;
+        r->num_activations--;
+    }
+    const unsigned idx = (r->activations_start + r->num_activations++) % sz;
+    r->activations[idx].serial = serial;
+    r->activations[idx].at = monotonic();
+}
+
+// Returns true if serial is that of a recent key or mouse button press or
+// release reported to the program, that was reported at most max_age ago and
+// was not used before. The event and all those before it can then no longer
+// be used. Otherwise, forgets all events, so that programs cannot guess
+// serials, as they get only one try for each event.
+bool
+screen_consume_activation_serial(Screen *self, uint32_t serial, monotonic_t max_age) {
+    ReportedInputEvents *r = &self->reported_input;
+    const unsigned sz = arraysz(r->activations);
+    const monotonic_t now = monotonic();
+    for (unsigned i = 0; serial && i < r->num_activations; i++) {
+        const unsigned idx = (r->activations_start + i) % sz;
+        if (r->activations[idx].serial == serial) {
+            const bool fresh = now - r->activations[idx].at <= max_age;
+            if (fresh) {
+                r->activations_start = (idx + 1) % sz;
+                r->num_activations -= i + 1;
+                return true;
+            }
+            break;
+        }
+    }
+    r->num_activations = 0;
+    return false;
+}
+
+// }}}
+
 void
 screen_set_key_encoding_flags(Screen *self, uint32_t val, uint32_t how) {
     unsigned idx = 0;
@@ -4803,7 +4892,7 @@ screen_set_key_encoding_flags(Screen *self, uint32_t val, uint32_t how) {
             break;
         }
     }
-    uint8_t q = val & 0x7f;
+    uint8_t q = val & KEY_ENCODING_SUPPORTED_FLAGS;
     if (how == 1) self->key_encoding_flags[idx] = q;
     else if (how == 2) self->key_encoding_flags[idx] |= q;
     else if (how == 3) self->key_encoding_flags[idx] &= ~q;
@@ -4813,7 +4902,7 @@ screen_set_key_encoding_flags(Screen *self, uint32_t val, uint32_t how) {
 
 void
 screen_push_key_encoding_flags(Screen *self, uint32_t val) {
-    uint8_t q = val & 0x7f;
+    uint8_t q = val & KEY_ENCODING_SUPPORTED_FLAGS;
     const unsigned sz = arraysz(self->main_key_encoding_flags);
     unsigned current_idx = 0;
     for (unsigned i = arraysz(self->main_key_encoding_flags); i-- > 0;) {
@@ -5596,7 +5685,7 @@ screen_fake_move_cursor_to_position(Screen *self, index_type start_x, index_type
             for (unsigned i = 0; i < count; i++) write_to_child(self, output, num);
         } else {
             GLFWkeyevent ev = {.key = key, .action = GLFW_PRESS};
-            int num = encode_glfw_key_event(&ev, false, 0, output);
+            int num = encode_glfw_key_event(&ev, false, 0, NULL, output);
             if (num != SEND_TEXT_TO_CHILD) {
                 for (unsigned i = 0; i < count; i++) write_to_child(self, output, num);
             }
@@ -6378,6 +6467,11 @@ program_status_report(Screen *self, PyObject *data) {
 void
 activation_token_request(Screen *self, PyObject *data) {
     CALLBACK("activation_token_request", "O", data);
+}
+
+void
+open_url_request(Screen *self, PyObject *data) {
+    CALLBACK("open_url_request", "O", data);
 }
 
 void
@@ -10717,6 +10811,17 @@ pause_rendering(Screen *self, PyObject *args) {
 }
 
 static PyObject *
+consume_activation_serial(Screen *self, PyObject *args) {
+    unsigned long long serial;
+    // For tests, the maximum age in seconds
+    double max_age = -1;
+    if (!PyArg_ParseTuple(args, "K|d", &serial, &max_age)) return NULL;
+    if (serial > UINT32_MAX) serial = 0; // not a valid serial, forgets all events, as any other
+    if (screen_consume_activation_serial(self, (uint32_t)serial, max_age < 0 ? ACTIVATION_SERIAL_VALIDITY : s_double_to_monotonic_t(max_age))) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+}
+
+static PyObject *
 send_escape_code_to_child(Screen *self, PyObject *args) {
     int code;
     PyObject *O;
@@ -11627,22 +11732,22 @@ static PyMethodDef methods[] = {
         MND(cmd_output, METH_VARARGS) MND(tab, METH_NOARGS) MND(backspace, METH_NOARGS) MND(linefeed, METH_NOARGS) MND(carriage_return, METH_NOARGS)
             MND(set_tab_stop, METH_NOARGS) MND(clear_tab_stop, METH_VARARGS) MND(reset_tab_stops, METH_NOARGS) MND(start_selection, METH_VARARGS)
                 MND(update_selection, METH_VARARGS){"clear_selection", (PyCFunction)clear_selection_, METH_NOARGS, ""},
-    MND(reverse_index, METH_NOARGS) MND(mark_as_dirty, METH_NOARGS) MND(reload_all_gpu_data, METH_NOARGS) MND(resize, METH_VARARGS)
-        MND(ignore_bells_for, METH_VARARGS) MND(set_margins, METH_VARARGS) MND(detect_url, METH_VARARGS) MND(rescale_images, METH_NOARGS)
-            MND(current_key_encoding_flags, METH_NOARGS) MND(text_for_selection, METH_VARARGS) MND(text_for_marked_url, METH_VARARGS)
-                MND(is_rectangle_select, METH_NOARGS) MND(scroll, METH_VARARGS) MND(scroll_to_absolute, METH_O) MND(fractional_scroll, METH_O)
-                    MND(scroll_to_prompt, METH_VARARGS) MND(set_last_visited_prompt, METH_VARARGS) MND(send_escape_code_to_child, METH_VARARGS)
-                        MND(pause_rendering, METH_VARARGS) MND(smooth_scroll_define, METH_VARARGS) MND(smooth_scroll, METH_VARARGS)
-                            MND(smooth_scroll_to, METH_VARARGS) MND(smooth_scroll_remove, METH_VARARGS) MND(smooth_scroll_regions, METH_NOARGS)
-                                MND(smooth_scroll_overflow, METH_VARARGS) MND(test_text_of_line_for_cursor, METH_VARARGS) MND(hyperlink_at, METH_VARARGS)
-                                    MND(toggle_alt_screen, METH_NOARGS) MND(reset_callbacks, METH_NOARGS) MND(paste, METH_O) MND(paste_bytes, METH_O)
-                                        MND(focus_changed, METH_O) MND(has_focus, METH_NOARGS) MND(has_activity_since_last_focus, METH_NOARGS)
-                                            MND(copy_colors_from, METH_O) MND(set_marker, METH_VARARGS) MND(marked_cells, METH_NOARGS)
-                                                MND(scroll_to_next_mark, METH_VARARGS) MND(update_only_line_graphics_data, METH_NOARGS) MND(bell, METH_NOARGS)
-                                                    MND(current_selections, METH_VARARGS) MND(update_graphics_layers, METH_NOARGS)
-                                                        MND(rendered_scroll_state, METH_NOARGS) MND(scrollbar_geometry, METH_NOARGS) MND(has_scrollbar, METH_O)
-                                                            MND(is_selection_dirty, METH_NOARGS){
-                                                                "select_graphic_rendition", (PyCFunction)_select_graphic_rendition, METH_VARARGS, ""},
+    MND(reverse_index,
+        METH_NOARGS) MND(mark_as_dirty, METH_NOARGS) MND(reload_all_gpu_data, METH_NOARGS) MND(resize, METH_VARARGS) MND(ignore_bells_for, METH_VARARGS)
+        MND(set_margins, METH_VARARGS) MND(detect_url, METH_VARARGS) MND(rescale_images, METH_NOARGS) MND(current_key_encoding_flags, METH_NOARGS)
+            MND(text_for_selection, METH_VARARGS) MND(text_for_marked_url, METH_VARARGS) MND(is_rectangle_select, METH_NOARGS) MND(scroll, METH_VARARGS)
+                MND(scroll_to_absolute, METH_O) MND(fractional_scroll, METH_O) MND(scroll_to_prompt, METH_VARARGS) MND(set_last_visited_prompt, METH_VARARGS)
+                    MND(send_escape_code_to_child, METH_VARARGS) MND(consume_activation_serial, METH_VARARGS) MND(pause_rendering, METH_VARARGS)
+                        MND(smooth_scroll_define, METH_VARARGS) MND(smooth_scroll, METH_VARARGS) MND(smooth_scroll_to, METH_VARARGS)
+                            MND(smooth_scroll_remove, METH_VARARGS) MND(smooth_scroll_regions, METH_NOARGS) MND(smooth_scroll_overflow, METH_VARARGS)
+                                MND(test_text_of_line_for_cursor, METH_VARARGS) MND(hyperlink_at, METH_VARARGS) MND(toggle_alt_screen, METH_NOARGS)
+                                    MND(reset_callbacks, METH_NOARGS) MND(paste, METH_O) MND(paste_bytes, METH_O) MND(focus_changed, METH_O)
+                                        MND(has_focus, METH_NOARGS) MND(has_activity_since_last_focus, METH_NOARGS) MND(copy_colors_from, METH_O)
+                                            MND(set_marker, METH_VARARGS) MND(marked_cells, METH_NOARGS) MND(scroll_to_next_mark, METH_VARARGS)
+                                                MND(update_only_line_graphics_data, METH_NOARGS) MND(bell, METH_NOARGS) MND(current_selections, METH_VARARGS)
+                                                    MND(update_graphics_layers, METH_NOARGS) MND(rendered_scroll_state, METH_NOARGS)
+                                                        MND(scrollbar_geometry, METH_NOARGS) MND(has_scrollbar, METH_O) MND(is_selection_dirty, METH_NOARGS){
+                                                            "select_graphic_rendition", (PyCFunction)_select_graphic_rendition, METH_VARARGS, ""},
 
     {NULL} /* Sentinel */
 };

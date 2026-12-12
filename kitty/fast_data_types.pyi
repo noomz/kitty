@@ -349,6 +349,8 @@ def encode_key_for_tty(
     key_encoding_flags: int = 0,
     text: str = '',
     cursor_key_mode: bool = False,
+    serial: int = 0,
+    screen: Optional['Screen'] = None,
 ) -> str:
     pass
 
@@ -1324,6 +1326,9 @@ class Screen:
         pass
 
     def send_escape_code_to_child(self, code: int, text: Union[str, bytes, Tuple[Union[str, bytes], ...]]) -> bool:
+        pass
+
+    def consume_activation_serial(self, serial: int, max_age: float = -1) -> bool:
         pass
 
     def reset_callbacks(self) -> None:

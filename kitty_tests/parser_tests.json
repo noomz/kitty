@@ -83,7 +83,15 @@
     "indexed_px_sz, root_frame_gap, current_frame_index, displayed_frame, the index of the",
     "frame that is displayed with 0 for the root frame, and frames: [{gap, data}] of the",
     "frames after the root frame, where a frame is compared for the given keys only.",
-    "layer_count: the number of images to draw for the screen as it is shown.",
+    "layer_count: the number of images to draw for the screen as it is shown, and layers:",
+    "[{attribute: value}] of them, in the order they are drawn, by z_index, then image_id,",
+    "then ref_id, the internal ids of the image and of the placement. src_rect and dest_rect",
+    "are [left, top, right, bottom], the first as fractions of the image, the second in the",
+    "coordinates of a window covering the screen, -1, -1 at its top left and 1, 1 at its",
+    "bottom right, compared to within 0.0001. The other attributes are group_count, the",
+    "number of layers from this one drawn together, z_index, image_id, ref_id, indexed_px_sz",
+    "and is_unscaled. Computing the layers removes the placements whose parents are missing,",
+    "and the images left with no placements, so checking them can change what later steps see.",
     "combinations: [[alternative, ...], ...] axes of alternatives, each a step or a list of",
     "steps. The test is run for every combination of one alternative from each axis, earlier",
     "axes varying slowest, with the steps of the chosen alternatives, in axis order, before",
@@ -327,7 +335,9 @@
       {"input": "\\x1b]7501;?\\x1b\\\\", "events": [["program_status_report", "?"]]},
       {"input": "\\x1b]7501;state=working:progress=40\\a", "events": [["program_status_report", "state=working:progress=40"]], "callbacks": {"program_status_reports": ["?", "state=working:progress=40"]}},
       {"input": "\\x1b]5524;i=x1\\x1b\\\\", "events": [["activation_token_request", "i=x1"]]},
-      {"input": "\\x1b]5524;i=x2:p=?\\a", "events": [["activation_token_request", "i=x2:p=?"]], "callbacks": {"activation_token_requests": ["i=x1", "i=x2:p=?"]}}
+      {"input": "\\x1b]5524;i=x2:p=?\\a", "events": [["activation_token_request", "i=x2:p=?"]], "callbacks": {"activation_token_requests": ["i=x1", "i=x2:p=?"]}},
+      {"input": "\\x1b]5525;i=x1:s=42;aHR0cHM6Ly9rLmV4\\x1b\\\\", "events": [["open_url_request", "i=x1:s=42;aHR0cHM6Ly9rLmV4"]]},
+      {"input": "\\x1b]5525;i=x2:p=?\\a", "events": [["open_url_request", "i=x2:p=?"]], "callbacks": {"open_url_requests": ["i=x1:s=42;aHR0cHM6Ly9rLmV4", "i=x2:p=?"]}}
     ]},
     {"name": "cht_large_count", "screen": {"cols": 80}, "steps": [
       {"input": "\\x1b[3I", "cursor": {"x": 24}},
