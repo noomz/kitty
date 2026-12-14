@@ -94,6 +94,9 @@ func (self *Screen) nuke_multicell_char_at(x, y uint, replace_with_spaces bool) 
 	if replace_with_spaces {
 		ch = ' '
 	}
+	if len(self.smooth_scroll.regions) > 0 {
+		self.ssr_nuke_overflow_parts(start, limit, rows_start, rows_limit, ch)
+	}
 	for r := rows_start; r < rows_limit; r++ {
 		cells := self.range_line(r).Cells
 		for i := start; i < limit; i++ {

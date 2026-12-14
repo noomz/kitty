@@ -87,6 +87,13 @@ class Callbacks:
         self.last_cmd_cmdline = ''
         self.last_cmd_exit_status = sys.maxsize
 
+    def new_screen(self, lines: int, columns: int, scrollback: int = 0, cell_width: int = 10, cell_height: int = 20, window_id: int = 0) -> Screen:
+        # The color callbacks need the screen's color profile, so always create
+        # screens via this method to ensure it is set.
+        s = Screen(self, lines, columns, scrollback, cell_width, cell_height, window_id, self)
+        self.color_profile = s.color_profile
+        return s
+
     def write(self, data) -> None:
         self.wtcbuf += bytes(data)
 
@@ -414,6 +421,11 @@ class SharedTestStep(TypedDict, total=False):
     images: dict[str, dict[str, object] | None]
     layer_count: int
     layers: list[dict[str, object]]
+    layers_scrolled_by: int
+    drawn_layers: list[dict[str, object]]
+    smooth_scroll_regions: dict[str, dict[str, object]]
+    smooth_scroll_region_count: int
+    smooth_scroll_overflow: dict[str, dict[str, list[str]]]
     numbered_images: dict[str, dict[str, object] | None]
     callbacks: dict[str, object]
     clear_callbacks: bool
@@ -533,7 +545,7 @@ IMAGE_KEYS = ('width', 'height', 'client_id', 'client_number', 'is_4byte_aligned
 
 
 # The attributes of the layers checked by the shared tests, besides src_rect and dest_rect
-LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled')
+LAYER_KEYS = ('group_count', 'z_index', 'image_id', 'ref_id', 'indexed_px_sz', 'is_unscaled', 'smooth_scroll_region')
 
 
 class GraphicsFrame(TypedDict):
@@ -724,17 +736,16 @@ class BaseTest(TestCase):
 
     def create_screen(self, cols=5, lines=5, scrollback=5, cell_width=10, cell_height=20, options=None):
         self.set_options(options)
-        c = Callbacks()
-        s = Screen(c, lines, cols, scrollback, cell_width, cell_height, 0, c)
-        c.color_profile = s.color_profile
+        s = Callbacks().new_screen(lines, cols, scrollback, cell_width, cell_height)
         if not hasattr(self, '_screens_to_verify_styles'):
             self._screens_to_verify_styles = []
         self._screens_to_verify_styles.append(s)
         return s
 
-    def run_shared_tests(self, name: str) -> None:
+    def run_shared_tests(self, name: str, screen_options: dict[str, object] | None = None) -> None:
         # Run the tests in kitty_tests/name, the test data shared with the Go
-        # VT implementation, see the description in kitty_tests/parser_tests.json
+        # VT implementation, see the description in kitty_tests/parser_tests.json.
+        # screen_options override the options of every screen of the tests.
         for test in load_shared_tests(name):
             if combinations := test.get('combinations'):
                 for combination in product(*map(enumerate, combinations)):
@@ -742,10 +753,10 @@ class BaseTest(TestCase):
                     with self.subTest(test['name'], combination=indices):
                         steps = [step for _, alt in combination for step in alt] + test['steps']
                         subject = {k: v for k, v in test.items() if k in ('screen', 'line', 'historybuf')}
-                        self.run_shared_test(cast(SharedTest, {'name': f'{test["name"]} combination {indices}', **subject, 'steps': steps}))
+                        self.run_shared_test(cast(SharedTest, {'name': f'{test["name"]} combination {indices}', **subject, 'steps': steps}), screen_options)
             else:
                 with self.subTest(test['name']):
-                    self.run_shared_test(test)
+                    self.run_shared_test(test, screen_options)
 
     def check_image(self, expected: dict[str, object] | None, img: GraphicsImage | None, msg: str) -> None:
         # The images and numbered_images checks of the shared tests, see kitty_tests/parser_tests.json
@@ -897,7 +908,7 @@ class BaseTest(TestCase):
                     obj = getattr(obj, attr)
                 self.ae(val, obj, f'{msg} {path}')
 
-    def run_shared_test(self, test: SharedTest) -> None:
+    def run_shared_test(self, test: SharedTest, screen_options: dict[str, object] | None = None) -> None:
         if is_buffer_test(test):
             return self.run_shared_buffer_test(test)
         s: Screen | None = None
@@ -911,7 +922,11 @@ class BaseTest(TestCase):
                     scrollback=sc.get('scrollback', 5),
                     cell_width=sc.get('cell_width', 10),
                     cell_height=sc.get('cell_height', 20),
-                    options={**sc.get('options', {}), **{k: to_color(v, True) for k, v in sc.get('colors', {}).items()}},
+                    options={
+                        **sc.get('options', {}),
+                        **{k: to_color(v, True) for k, v in sc.get('colors', {}).items()},
+                        **(screen_options or {}),
+                    },
                 )
                 cell_size = sc.get('cell_width', 10), sc.get('cell_height', 20)
             c: Callbacks = s.callbacks
@@ -1033,11 +1048,28 @@ class BaseTest(TestCase):
                 for ident, expected in step.get(key, {}).items():
                     self.check_image(expected, cast(GraphicsImage | None, lookup(int(ident))), f'{msg} {key}: {ident}')
             if 'layer_count' in step or 'layers' in step:
-                layers = s.grman.update_layers(s.scrolled_by, -1, -1, 2 / s.columns, 2 / s.lines, s.columns, s.lines, *cell_size)
+                # the layers as if the screen was scrolled back by layers_scrolled_by, without the smooth scroll regions
+                scrolled_by = step.get('layers_scrolled_by', s.scrolled_by)
+                layers = s.grman.update_layers(scrolled_by, -1, -1, 2 / s.columns, 2 / s.lines, s.columns, s.lines, *cell_size)
                 if 'layer_count' in step:
                     self.ae(step['layer_count'], len(layers), f'{msg} layer_count')
                 if 'layers' in step:
                     self.check_layers(step['layers'], layers, f'{msg} layers')
+            if 'drawn_layers' in step:
+                # the layers as they are drawn, with the smooth scroll regions
+                self.check_layers(step['drawn_layers'], s.update_graphics_layers(), f'{msg} drawn_layers')
+            if 'smooth_scroll_region_count' in step:
+                self.ae(step['smooth_scroll_region_count'], len(s.smooth_scroll_regions()), f'{msg} smooth_scroll_region_count')
+            for ident, expected_region in step.get('smooth_scroll_regions', {}).items():
+                regions = {r['id']: r for r in s.smooth_scroll_regions()}
+                self.assertIn(int(ident), regions, f'{msg} smooth_scroll_regions: {ident}')
+                for key, val in expected_region.items():
+                    self.ae(val, regions[int(ident)][key], f'{msg} smooth_scroll_regions: {ident} {key}')
+            for ident, sides in step.get('smooth_scroll_overflow', {}).items():
+                for side, rows in sides.items():
+                    if side not in ('before', 'after'):
+                        raise KeyError(f'{msg}: invalid smooth_scroll_overflow side: {side}')
+                    self.ae(tuple(rows), s.smooth_scroll_overflow(int(ident), side == 'before'), f'{msg} smooth_scroll_overflow: {ident} {side}')
             for attr, val in step.get('callbacks', {}).items():
                 self.ae(val, as_json(getattr(c, attr)), msg)
             if 'multiline_chars' in step:
@@ -1138,7 +1170,7 @@ class PTY:
         self.set_window_size(rows=rows, columns=columns)
         self.needs_da1 = needs_da1
         self.callbacks = Callbacks(self)
-        self.screen = Screen(self.callbacks, rows, columns, scrollback, cell_width, cell_height, window_id, self.callbacks)
+        self.screen = self.callbacks.new_screen(rows, columns, scrollback, cell_width, cell_height, window_id)
         self.received_bytes = b''
 
     def spawn_child(self, argv, rows, columns, cwd, env, stdin_fd):

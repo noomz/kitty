@@ -1474,6 +1474,12 @@ class TestScreen(BaseTest):
         check(14)
         self.assertNotIn('mark1_background', cp.as_dict())
 
+    def test_pty_color_profile(self):
+        with self.create_pty() as pty:
+            parse_bytes(pty.screen, b'\x1b]11;#123456\x07\x1b]11;?\x07')
+            self.ae(pty.screen.color_profile.default_bg, Color(0x12, 0x34, 0x56))
+            self.ae(pty.callbacks.wtcbuf, b'\x1b]11;rgb:1212/3434/5656\x1b\\')
+
     def test_color_profile(self):
         from kitty.fast_data_types import COLOR_LAYER_WINDOW, NULL_COLOR_VALUE, patch_color_profiles
 
@@ -2151,6 +2157,27 @@ class TestScreen(BaseTest):
         s.draw('cd')
         s.cursor.x = 1
         self.ae(s.ime_text_around_cursor(), ('c', 'd'))
+
+    def test_osc_9_progress(self):
+        from functools import partial
+        from unittest.mock import Mock, patch
+
+        from kitty.progress import Progress, ProgressState
+        from kitty.window import Window
+
+        s = self.create_screen()
+        w = Mock(screen=s, progress=Progress())
+        s.callbacks.desktop_notify = partial(Window.desktop_notify, w)
+        with patch('kitty.window.log_error') as log_error:
+            parse_bytes(s, b'\x1b]9;4;1;50\x1b\\')
+            self.ae((w.progress.state, w.progress.percent), (ProgressState.set, 50))
+            parse_bytes(s, b'\x1b]9;4;4;\x1b\\')
+            self.ae((w.progress.state, w.progress.percent), (ProgressState.paused, 50))
+            parse_bytes(s, b'\x1b]9;4;0;\x1b\\')
+            self.ae((w.progress.state, w.progress.percent), (ProgressState.unset, 0))
+            log_error.assert_not_called()
+            parse_bytes(s, b'\x1b]9;4;\x1b\\')
+            log_error.assert_called_once()
 
     def test_cwd_change_notification(self):
         from kitty.window import Watchers, Window
