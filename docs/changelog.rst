@@ -331,6 +331,10 @@ Detailed list of changes
   files could be lost or removed (:pull:`10961`, :pull:`10962`,
   :pull:`10963`)
 
+- :doc:`Transfer kitten </kittens/transfer>`: Fix directory names starting
+  with a wide character being dropped when shortening paths in the progress
+  display (:pull:`11104`)
+
 - Wayland/X11: Fix programs dragging data into kitty not being told the
   correct result of the drop, and dropping files into programs such as the
   dnd kitten failing silently on X11 (:iss:`10944`)
@@ -369,6 +373,12 @@ Detailed list of changes
   the terminal application enables enhanced paste events, and the working
   directory of a different process sometimes being used for new windows
   (:pull:`11005`)
+
+- Line editing in kittens such as the kitty shell and :doc:`ask <kittens/ask>`:
+  Fix moving or deleting several words at once with a numeric argument putting
+  the cursor in the wrong place or crashing, and deleting several space
+  delimited words across a line break deleting the wrong text (:pull:`11106`)
+
 
 0.51.1 [2026-11-23]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
