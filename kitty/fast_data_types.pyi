@@ -650,6 +650,7 @@ def create_os_window(
     y: Optional[int] = None,
     disallow_override_title: bool = False,
     layer_shell_config: Optional[LayerShellConfig] = None,
+    focus_on_show: bool = True,
 ) -> int:
     pass
 
@@ -1408,16 +1409,35 @@ class Screen:
         insert_wrap_markers: bool = False,
         continues_previous: bool = False,
         continued_by_next: bool = False,
+        with_placements: bool = False,
     ) -> None:
         # continues_previous: the output is appended to that of the lines above (the scrollback pager history for
         # as_text_for_history_buf, the history for the others), so a bidi paragraph that opened stays open.
         # continued_by_next: the output of the lines below is appended to it, so a bidi paragraph they continue is left open.
+        # with_placements: the ANSI text places the images of the main screen in the cells where they start, for the
+        # scrollback pager, in the images copy_images_for_pager() copies. Only for as_text_non_visual, as_text_for_history_buf
+        # and as_text_alternate when the alternate screen is in use, as then it writes the main screen.
         pass
     as_text_non_visual = as_text
     as_text_alternate = as_text
     as_text_for_history_buf = as_text
 
-    def cmd_output(self, which: int, callback: Callable[[str], None], as_ansi: bool, insert_wrap_markers: bool) -> bool:
+    def cmd_output(
+        self,
+        which: int,
+        callback: Callable[[str], None],
+        as_ansi: bool,
+        insert_wrap_markers: bool,
+        continues_previous: bool = False,
+        continued_by_next: bool = False,
+        with_placements: bool = False,
+    ) -> bool:
+        # The args after which are those of as_text()
+        pass
+
+    def cmd_output_is_latest(self, which: int) -> bool:
+        # Whether the output of the type is that of the last command run, with
+        # no output of another command after it
         pass
 
     def scroll_until_cursor_prompt(self, add_to_scrollback: bool = True) -> None:
@@ -1455,6 +1475,10 @@ class Screen:
     def change_pointer_shape(self, op: str, name: str) -> None: ...
     def bell(self) -> None: ...
     def pause_rendering(self, pause: bool = True, for_how_long_in_ms: int = 100) -> bool: ...
+    def copy_images_for_pager(self, src: 'Screen') -> None: ...
+    def receive_images_for_pager(self) -> bool: ...
+    def grant_image_read_token(self, token: str | bytes) -> None: ...
+    def pager_virtual_placements(self) -> str: ...
     def smooth_scroll_define(
         self,
         id: int,
@@ -1611,6 +1635,8 @@ def spawn(
     kitten_exe: str,
     forward_stdio: bool,
     pass_fds: tuple[int, ...],
+    # If not None, the env var to append the pid of the child to, in the child
+    env_with_pid: str | None = None,
 ) -> int:
     pass
 

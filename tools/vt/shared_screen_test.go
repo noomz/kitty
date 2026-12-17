@@ -374,30 +374,36 @@ type screen_test_step struct {
 	// The text in the overflow buffers of the smooth scroll regions by id, before and after them
 	Smooth_scroll_overflow map[string]map[string][]string `json:"smooth_scroll_overflow"`
 	// The events of the parser, checked by the parser tests
-	Events          json.RawMessage  `json:"events"`
-	Lines           map[int]string   `json:"lines"`
-	Ansi            map[int]string   `json:"ansi"`
-	Visual_lines    map[uint]string  `json:"visual_lines"`
-	Cmd_output      map[int]string   `json:"cmd_output"`
-	Cmd_output_ansi map[int]string   `json:"cmd_output_ansi"`
-	Continued       map[uint]bool    `json:"continued"`
-	Hyperlink_ids   map[int][]uint16 `json:"hyperlink_ids"`
-	Selections      map[uint][]uint8 `json:"selections"`
-	Widths          map[int][]uint   `json:"widths"`
-	Wcswidth        map[string]int   `json:"wcswidth"`
-	Linebuf         *string          `json:"linebuf"`
-	History         *string          `json:"history"`
-	Cursor          *test_cursor     `json:"cursor"`
-	Cells           []test_cells     `json:"cells"`
-	Cpu_cells       []test_cpu_cells `json:"cpu_cells"`
-	Multiline_chars string           `json:"multiline_chars"`
-	Written         *string          `json:"written"`
+	Events          json.RawMessage `json:"events"`
+	Lines           map[int]string  `json:"lines"`
+	Ansi            map[int]string  `json:"ansi"`
+	Visual_lines    map[uint]string `json:"visual_lines"`
+	Cmd_output      map[int]string  `json:"cmd_output"`
+	Cmd_output_ansi map[int]string  `json:"cmd_output_ansi"`
+	// The ANSI text of the output, placing the images in it
+	Cmd_output_ansi_placements map[int]string `json:"cmd_output_ansi_placements"`
+	// The options of AsText(), as the names of the arguments of as_text() in kitty/window.py separated by commas
+	As_text         map[string]string `json:"as_text"`
+	Continued       map[uint]bool     `json:"continued"`
+	Hyperlink_ids   map[int][]uint16  `json:"hyperlink_ids"`
+	Selections      map[uint][]uint8  `json:"selections"`
+	Widths          map[int][]uint    `json:"widths"`
+	Wcswidth        map[string]int    `json:"wcswidth"`
+	Linebuf         *string           `json:"linebuf"`
+	History         *string           `json:"history"`
+	Cursor          *test_cursor      `json:"cursor"`
+	Cells           []test_cells      `json:"cells"`
+	Cpu_cells       []test_cpu_cells  `json:"cpu_cells"`
+	Multiline_chars string            `json:"multiline_chars"`
+	Written         *string           `json:"written"`
 	// written with {primary}, {secondary} and {version} replaced by the version of kitty
 	Written_template *string `json:"written_template"`
 	// The colors, by the names of kitty options, that the program running in the terminal currently sees, null for no color
 	Current_colors  map[string]*string   `json:"current_colors"`
 	Written_params  *test_written_params `json:"written_params"`
 	Clear_callbacks bool                 `json:"clear_callbacks"`
+	// {y: [stamp, rtl, auto]} of the bidi records of screen lines
+	Bidi_records map[int]test_bidi_record `json:"bidi_records"`
 	// [[x, y, payload], ...] of the glyphs bound to cells, null for none
 	Bound_glyphs [][3]json.RawMessage `json:"bound_glyphs"`
 	Glyph_usage  map[string]int       `json:"glyph_usage"`
@@ -411,6 +417,8 @@ type screen_test_step struct {
 		// The number of images, and the size in bytes of the data of their frames
 		Grman_image_count           *uint `json:"grman.image_count"`
 		Grman_disk_cache_total_size *uint `json:"grman.disk_cache.total_size"`
+		// A string, or null for none
+		Last_reported_cwd json.RawMessage `json:"last_reported_cwd"`
 	} `json:"state"`
 	Style_table *struct {
 		Count      *uint `json:"count"`
@@ -623,6 +631,10 @@ func (st *screen_test_state) run_op(op test_op) any {
 			return text
 		}
 		return nil
+	case "grant_image_read_token":
+		if err := s.GrantImageReadToken([]byte(op_arg[string](t, op, 0))); err != nil {
+			t.Fatalf("%s: %s", st.msg, err)
+		}
 	case "historybuf.pagerhist_as_text":
 		return s.historybuf.PagerHistoryAsText(false)
 	case "historybuf.pagerhist_write":
@@ -1004,13 +1016,43 @@ func (st *screen_test_state) check(step screen_test_step) {
 		t.Fatalf("%s: unknown multiline_chars check: %s", msg, step.Multiline_chars)
 	}
 	for which, text := range step.Cmd_output {
-		if got, _, _ := s.CmdOutput(which, false); got != text {
+		if got, _, _ := s.CmdOutput(which, false, false); got != text {
 			t.Errorf("%s cmd_output %d: expected %q got %q", msg, which, text, got)
 		}
 	}
 	for which, text := range step.Cmd_output_ansi {
-		if got, _, _ := s.CmdOutput(which, true); got != text {
+		if got, _, _ := s.CmdOutput(which, true, false); got != text {
 			t.Errorf("%s cmd_output_ansi %d: expected %q got %q", msg, which, text, got)
+		}
+	}
+	for which, text := range step.Cmd_output_ansi_placements {
+		if got, _, _ := s.CmdOutput(which, true, true); got != text {
+			t.Errorf("%s cmd_output_ansi_placements %d: expected %q got %q", msg, which, text, got)
+		}
+	}
+	for flags, text := range step.As_text {
+		var opts AsTextOptions
+		for f := range strings.SplitSeq(flags, ",") {
+			switch f {
+			case "":
+			case "as_ansi":
+				opts.ANSI = true
+			case "add_history":
+				opts.History = true
+			case "add_wrap_markers":
+				opts.WrapMarkers = true
+			case "alternate_screen":
+				opts.AlternateScreen = true
+			case "add_cursor":
+				opts.Cursor = true
+			case "add_placements":
+				opts.Placements = true
+			default:
+				t.Fatalf("%s: unknown as_text option: %s", msg, f)
+			}
+		}
+		if got := s.AsText(opts); got != text {
+			t.Errorf("%s as_text %s:\nexpected %q\ngot      %q", msg, flags, text, got)
 		}
 	}
 	for y, want := range step.Continued {
@@ -1117,6 +1159,22 @@ func (st *screen_test_state) check(step screen_test_step) {
 		if want.Cursor_key_mode != nil && *want.Cursor_key_mode != s.Modes.DECCKM {
 			t.Errorf("%s state cursor_key_mode: expected %v", msg, *want.Cursor_key_mode)
 		}
+		if want.Last_reported_cwd != nil {
+			// a JSON null for none
+			var expected *string
+			if err := json.Unmarshal(want.Last_reported_cwd, &expected); err != nil {
+				t.Fatal(err)
+			}
+			cwd, ok := s.LastReportedCwd()
+			if ok != (expected != nil) || (ok && cwd != *expected) {
+				t.Errorf("%s state last_reported_cwd: expected %s got %q (reported: %v)", msg, want.Last_reported_cwd, cwd, ok)
+			}
+		}
+	}
+	for y, want := range step.Bidi_records {
+		if got := screen_bidi_record(s, uint(y)); got != want {
+			t.Errorf("%s bidi_records: %d: expected %v got %v", msg, y, want, got)
+		}
 	}
 	for _, c := range step.Cpu_cells {
 		for y := c.y1; y <= c.y2; y++ {
@@ -1141,8 +1199,38 @@ func (st *screen_test_state) check(step screen_test_step) {
 	}
 }
 
+// The bidi record of a line as [stamp, rtl, auto], see the bidi_records check
+type test_bidi_record struct {
+	stamp     uint8
+	rtl, auto bool
+}
+
+func (self *test_bidi_record) UnmarshalJSON(data []byte) error {
+	var v [3]json.RawMessage
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(v[0], &self.stamp); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(v[1], &self.rtl); err != nil {
+		return err
+	}
+	return json.Unmarshal(v[2], &self.auto)
+}
+
+// The record of screen line y, as test_bidi_line_record() in kitty/screen.c
+// gives it: the record of a line without text is not used
+func screen_bidi_record(s *Screen, y uint) test_bidi_record {
+	a := s.linebuf.attrs[y]
+	if a.Bidi_stamp() != 0 && line_is_empty(s.linebuf.Line(y)) {
+		line_attrs_set_bidi(&a, 0)
+	}
+	return test_bidi_record{a.Bidi_stamp(), a.Bidi_rtl() != 0, a.Bidi_auto() != 0}
+}
+
 func TestSharedScreenTests(t *testing.T) {
-	for _, name := range []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "graphics_tests.json", "smooth_scroll_tests.json", "glyph_tests.json"} {
+	for _, name := range []string{"parser_tests.json", "screen_tests.json", "multicell_tests.json", "graphics_tests.json", "smooth_scroll_tests.json", "glyph_tests.json", "bidi_tests.json"} {
 		for _, test := range load_shared_tests(t, name) {
 			if is_buffer_test(test) {
 				continue

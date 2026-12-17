@@ -16,7 +16,7 @@ import termios
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from itertools import product
 from typing import Literal, NotRequired, TypedDict, cast
 from unittest import TestCase
@@ -29,6 +29,7 @@ from kitty.fast_data_types import (
     CURSOR_BLOCK,
     CURSOR_HOLLOW,
     CURSOR_UNDERLINE,
+    ESC_OSC,
     NO_CURSOR_SHAPE,
     TEXT_SIZE_CODE,
     ColorProfile,
@@ -402,6 +403,9 @@ class SharedTestStep(TypedDict, total=False):
     visual_lines: dict[str, str]
     cmd_output: dict[str, str]
     cmd_output_ansi: dict[str, str]
+    # the ANSI text of the output, placing the images in it
+    cmd_output_ansi_placements: dict[str, str]
+    as_text: dict[str, str]
     continued: dict[str, bool]
     hyperlink_ids: dict[str, list[int]]
     selections: dict[str, list[int]]
@@ -430,6 +434,7 @@ class SharedTestStep(TypedDict, total=False):
     numbered_images: dict[str, dict[str, object] | None]
     callbacks: dict[str, object]
     clear_callbacks: bool
+    bidi_records: dict[str, list[object]]
     bound_glyphs: list[tuple[int, int, str | None]]
     glyph_usage: dict[str, int]
     multiline_chars: Literal['in_bounds', 'not_torn']
@@ -616,6 +621,14 @@ class EventDump(list[str | list[object]]):
                 self.append(text)
         else:
             self.append([event, *args])
+
+
+def reply_to_pointer_shape(screen: Screen, data: str | bytes) -> None:
+    # OSC 22, as handled by Window.set_dynamic_color()
+    from kitty.window import set_pointer_shape
+
+    if ret := set_pointer_shape(screen, data if isinstance(data, str) else str(data, 'utf-8', 'replace')):
+        screen.send_escape_code_to_child(ESC_OSC, '22;' + ret)
 
 
 def as_json(x: object) -> object:
@@ -933,6 +946,15 @@ class BaseTest(TestCase):
             fast_data_types.vg_set_window_limits()
 
     def run_shared_screen_test(self, test: SharedTest, screen_options: dict[str, object] | None) -> None:
+        screens: list[Screen] = []
+        try:
+            self._run_shared_screen_test(test, screen_options, screens)
+        finally:
+            for s in screens:
+                # break the reference cycle of the pointer shape handler, screens are not garbage collected
+                s.callbacks.set_pointer_shape = lambda data: None
+
+    def _run_shared_screen_test(self, test: SharedTest, screen_options: dict[str, object] | None, screens: list[Screen]) -> None:
         s: Screen | None = None
         for i, step in enumerate(test['steps']):
             msg = f'{test["name"]} step {i}'
@@ -951,6 +973,8 @@ class BaseTest(TestCase):
                     },
                 )
                 cell_size = sc.get('cell_width', 10), sc.get('cell_height', 20)
+                s.callbacks.set_pointer_shape = partial(reply_to_pointer_shape, s)
+                screens.append(s)
             c: Callbacks = s.callbacks
             result: object = None
             for name, *args in step.get('ops', ()):
@@ -1009,11 +1033,20 @@ class BaseTest(TestCase):
                 if not 0 <= int(y) < s.lines:
                     raise IndexError(f'{msg} visual line out of bounds: {y}')
                 self.ae(text, str(s.visual_line(int(y))), f'{msg} visual line: {y}')
-            for key, as_ansi in (('cmd_output', False), ('cmd_output_ansi', True)):
+            for key, as_ansi, with_placements in (
+                ('cmd_output', False, False),
+                ('cmd_output_ansi', True, False),
+                ('cmd_output_ansi_placements', True, True),
+            ):
                 for which, text in step.get(key, {}).items():
                     output: list[str] = []
-                    s.cmd_output(int(which), output.append, as_ansi)
+                    s.cmd_output(int(which), output.append, as_ansi, False, False, False, with_placements)
                     self.ae(text, ''.join(output), f'{msg} {key}: {which}')
+            if 'as_text' in step:
+                from kitty.window import as_text
+
+                for flags, text in step['as_text'].items():
+                    self.ae(text, as_text(s, **{f: True for f in flags.split(',') if f}), f'{msg} as_text: {flags}')
             for y, cont in step.get('continued', {}).items():
                 self.ae(cont, s.linebuf.is_continued(int(y)), msg)
             for y, widths in step.get('widths', {}).items():
@@ -1034,6 +1067,8 @@ class BaseTest(TestCase):
                 obj: object = s
                 for attr in path.split('.'):
                     obj = getattr(obj, attr)
+                if isinstance(obj, bytes):
+                    obj = obj.decode()
                 self.ae(val, obj, f'{msg} {path}')
             if 'linebuf' in step:
                 self.ae(step['linebuf'], str(s.linebuf), msg)
@@ -1112,6 +1147,8 @@ class BaseTest(TestCase):
                     if side not in ('before', 'after'):
                         raise KeyError(f'{msg}: invalid smooth_scroll_overflow side: {side}')
                     self.ae(tuple(rows), s.smooth_scroll_overflow(int(ident), side == 'before'), f'{msg} smooth_scroll_overflow: {ident} {side}')
+            for y, record in step.get('bidi_records', {}).items():
+                self.ae(tuple(record), s.test_bidi_line_record(int(y)), f'{msg} bidi_records: {y}')
             for x, y, payload in step.get('bound_glyphs', ()):
                 self.ae(payload, s.registered_glyph_at(x, y), f'{msg} bound_glyphs: {x}, {y}')
             if 'glyph_usage' in step:

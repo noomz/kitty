@@ -47,6 +47,9 @@
     "which is 0 for the last run command, 1 the first on the screen, 2 the last visited and 3",
     "the last with non-empty output.",
     "cmd_output_ansi: the same with the output as ANSI.",
+    "cmd_output_ansi_placements: the same with the ANSI text placing the images in the output, for the scrollback pager.",
+    "as_text: {options: text} of the screen, as given by kitty.window.as_text(), options are the names of its arguments that are",
+    "true, separated by commas.",
     "linebuf, history: the text of all screen and scrollback lines.",
     "state: {attribute.path: value} of the screen, cursor: {attribute: value} of the cursor.",
     "cells: [[x, y, {attribute: value}], ...] of the cell at x, y or",
@@ -107,6 +110,10 @@
     "[text, ...], after: [...]}} of the rows in the overflow buffers above and below a vertically",
     "scrolled region, nearest first, or for a horizontally scrolled one the columns to the left",
     "and right of each of its rows.",
+    "bidi_records: {y: [stamp, rtl, auto]} the bidi record of the screen line, as written by text",
+    "drawn in bidi mode, see bidi_support in docs/misc-protocol.rst. The record of a line without",
+    "text is not used, it is given as unstamped. auto without stamp is the direction a leading",
+    "mark set on a line with no record.",
     "bound_glyphs: [[x, y, payload], ...] the payload of the glyph protocol glyph bound to the",
     "cell when it was printed, null if none, and glyph_usage: {registered, bound, registered_memory,",
     "bound_memory} the number of glyphs registered by the screen and of text cache entries bound",
@@ -243,6 +250,13 @@
       {"comment": "Unknown codes, a message has at most 64 bytes of the code and the NUL ends it", "input": "\\x1b]3;x\\x07\\x1b]99999;x\\x07\\x1b]311111111111111111111111111111111111111111111111111111111111111\\x07\\x1b]3111111111111111111111111111111111111111111111111111111111111111\\x07\\x1b]3\\x00y\\x07", "events": [["error", "Unknown OSC escape code: 3;x"], ["error", "Unknown OSC escape code: 99999;x"], ["error", "Unknown OSC escape code: 311111111111111111111111111111111111111111111111111111111111111"], ["error", "Unknown OSC escape code: 3111111111111111111111111111111111111111111111111111111111111111..."], ["error", "Unknown OSC escape code: 3"]]},
       {"comment": "Unknown codes that are not valid UTF-8 are not reported, unless the message is cut before it", "input": "\\x1b]3;\\xff\\x07\\x1b]3;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\xc3\\xa9\\x07\\x1b]3;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\xc3\\xa9\\x07\\x1b]3;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\xff\\x07", "events": [["error", "Unknown OSC escape code: 3;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxé..."], ["error", "Unknown OSC escape code: 3;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..."]]},
       {"comment": "A code ends at BEL or ESC \\\\ and a \\\\ on its own is part of it", "input": "\\x1b]2;a\\\\b\\x07\\x1b]2;c\\x1b\\\\d\\x1b]2;e\\x1bf\\x07", "events": [["set_title", "a\\b"], ["set_title", "c"], "d", ["set_title", "e\u001bf"]]}
+    ]},
+    {"name": "osc_length_limit", "steps": [
+      {"comment": "The length of an unfinished code is checked at each \\ that does not end it, a code of the longest allowed length", "input": {"repeat": ["\\x1b]2;", {"repeat": "\\\\x", "times": 131071}, "\\x07"], "times": 1}, "events": [["set_title", {"repeat": "\\x", "times": 131071}]]},
+      {"comment": "A code that is too long at a \\ is ignored, what follows the \\ is not part of it", "input": {"repeat": ["\\x1b]2;", {"repeat": "\\\\x", "times": 131072}, "\\x07"], "times": 1}, "events": [["error", "VTE_OSC escape code too long (262145 bytes), ignoring it"], "x", ["screen_bell"]]},
+      {"input": {"repeat": ["\\x1b]2;", {"repeat": "x", "times": 262142}, "\\\\\\x07"], "times": 1}, "events": [["error", "VTE_OSC escape code too long (262145 bytes), ignoring it"], ["screen_bell"]]},
+      {"comment": "A code of the longest allowed length that ends with ESC \\\\ is not ignored when the input is cut after the ESC", "input": {"repeat": ["\\x1b]2;", {"repeat": "x", "times": 262142}, "\\x1b\\\\"], "times": 1}, "events": [["set_title", {"repeat": "x", "times": 262142}]]},
+      {"comment": "An OSC 52 is sent in parts, the part ends before the \\", "input": {"repeat": ["\\x1b]52;c;", {"repeat": "a\\\\", "times": 131071}, "\\x07"], "times": 1}, "events": [["clipboard_control", -52, {"repeat": ["c;", {"repeat": "a\\", "times": 131069}, "a"], "times": 1}], ["clipboard_control", 52, ";\\a\\"]]}
     ]},
     {"name": "osc_text_sizing", "steps": [
       {"comment": "Keys and a payload, which is the rest after the first ; and can have any chars", "input": "\\x1b]66;w=2:s=3;x\\x07\\x1b]66;n=1:d=2:v=1:h=2:x=3:y=4:c=5:r=6;a;b:c=d\\x07", "events": [["multicell_command", {"width": 2, "scale": 3, "payload": "x"}], ["multicell_command", {"subscale_n": 1, "subscale_d": 2, "vertical_align": 1, "horizontal_align": 2, "part_x": 3, "part_y": 4, "part_columns": 5, "part_rows": 6, "payload": "a;b:c=d"}]]},

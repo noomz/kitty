@@ -160,6 +160,7 @@ from .options.types import Options, nullable_colors
 from .options.utils import KeyboardMode, KeyDefinition, MapType, clamp_font_size
 from .os_window_size import initial_window_size_func
 from .popups import pad_popup, popup_for_choices, popup_for_line
+from .scrollback_pager import ScrollbackPager, env_for_pager, resolve_scrollback_pager, scrollback_pager_cmdline
 from .session import (
     Session,
     close_session_with_confirm,
@@ -636,6 +637,7 @@ class Boss:
         override_title: str | None = None,
         x: int | None = None,
         y: int | None = None,
+        focus_on_show: bool = True,
     ) -> int:
         if os_window_id is None:
             size_data = get_os_window_sizing_data(opts_for_size or get_options(), startup_session)
@@ -657,6 +659,7 @@ class Boss:
                     disallow_override_title=bool(wtitle),
                     x=x,
                     y=y,
+                    focus_on_show=focus_on_show,
                 )
         else:
             wname = self.args.name or self.args.cls or appname
@@ -665,13 +668,15 @@ class Boss:
         self.os_window_map[os_window_id] = tm
         return os_window_id
 
-    def add_os_panel(self, cfg: LayerShellConfig, wclass: str | None = appname, wname: str | None = appname) -> int:
+    def add_os_panel(self, cfg: LayerShellConfig, wclass: str | None = appname, wname: str | None = appname, focus_on_show: bool = True) -> int:
         if not is_layer_shell_supported():
             raise RuntimeError('Creating desktop panels is not supported on this platform')
         wclass = wclass or appname
         wname = wname or appname
         size_data = get_os_window_sizing_data(get_options(), None)
-        os_window_id = create_os_window(initial_window_size_func(size_data, {}), lambda *a: None, appname, wname, wclass, None, layer_shell_config=cfg)
+        os_window_id = create_os_window(
+            initial_window_size_func(size_data, {}), lambda *a: None, appname, wname, wclass, None, layer_shell_config=cfg, focus_on_show=focus_on_show
+        )
         tm = TabManager(os_window_id, self.args, wclass, wname, None)
         self.os_window_map[os_window_id] = tm
         return os_window_id
@@ -1319,7 +1324,7 @@ class Boss:
         window.child_died, window.child_exit_status = child_died, exit_status
         window.child_exit_code = os.waitstatus_to_exitcode(exit_status)
         with self.suppress_focus_change_events():
-            for close_action in window.actions_on_close:
+            for close_action in (*window.reporting_actions_on_close, *window.actions_on_close):
                 try:
                     close_action(window)
                 except Exception:
@@ -1351,7 +1356,7 @@ class Boss:
                     import traceback
 
                     traceback.print_exc()
-            del window.actions_on_close[:], window.actions_on_removal[:]
+            del window.actions_on_close[:], window.reporting_actions_on_close[:], window.actions_on_removal[:]
 
         window = self.active_window
         if window is not prev_active_window:
@@ -2878,30 +2883,52 @@ class Boss:
                 s.shutdown(socket.SHUT_RDWR)
             s.close()
 
-    def display_scrollback(self, window: Window, data: bytes | str, input_line_number: int = 0, title: str = '', report_cursor: bool = True) -> Window | None:
+    def scrollback_pager(self) -> ScrollbackPager:
+        return resolve_scrollback_pager(get_options().scrollback_pager)
 
-        def prepare_arg(x: str) -> str:
-            x = x.replace('INPUT_LINE_NUMBER', str(input_line_number))
-            x = x.replace('CURSOR_LINE', str(window.screen.cursor.y + 1) if report_cursor else '0')
-            x = x.replace('CURSOR_COLUMN', str(window.screen.cursor.x + 1) if report_cursor else '0')
-            return x
-
-        cmd = list(map(prepare_arg, get_options().scrollback_pager))
-        if not os.path.isabs(cmd[0]):
-            resolved_exe = which(cmd[0])
-            if not resolved_exe:
-                log_error(f'The scrollback_pager {cmd[0]} was not found in PATH, falling back to less')
-                resolved_exe = which('less') or 'less'
-            cmd[0] = resolved_exe
-
-        if os.path.basename(cmd[0]) == 'less':
-            cmd.append('-+F')  # reset --quit-if-one-screen
+    def display_scrollback(
+        self,
+        window: Window,
+        data: bytes | str,
+        input_line_number: int = 0,
+        title: str = '',
+        report_cursor: bool = True,
+        with_images: bool = False,
+        with_wrap_markers: bool = False,
+        pager: ScrollbackPager | None = None,
+        kitten_args: Sequence[str] = (),
+    ) -> Window | None:
+        # pager: the scrollback pager, as given by Boss.scrollback_pager(), which tells what data can have
+        # with_images: data places the images of window, see Window.as_text(), which are copied to the window of the pager
+        # with_wrap_markers: data has the wrap markers of the rows of window, see Window.as_text()
+        # kitten_args: arguments for the pager, if it is the pager kitten
+        # title: the title of the window of the pager, that of window followed by (history), if empty
+        if pager is None:
+            pager = self.scrollback_pager()
+        provided = frozenset(name for name, present in (('images', with_images), ('wrap-markers', with_wrap_markers)) if present)
+        cursor_line, cursor_column = (window.screen.cursor.y + 1, window.screen.cursor.x + 1) if report_cursor else (0, 0)
+        title = title or _('{} (history)').format(window.title)
+        cmd = scrollback_pager_cmdline(pager, input_line_number, cursor_line, cursor_column, provided, kitten_args, title)
         tab = self.active_tab
         if tab is not None:
             bdata = data.encode('utf-8') if isinstance(data, str) else data
-            return tab.new_special_window(
-                SpecialWindow(cmd, bdata, title or _('History'), overlay_for=window.id, cwd=window.cwd_of_child), copy_colors_from=self.active_window
+            # The pager kitten sets the title of its window, to that of the
+            # file it shows, so the title is not an override for it
+            override_title = None if pager.kitten_args_at else title
+            w = tab.new_special_window(
+                SpecialWindow(cmd, bdata, override_title, overlay_for=window.id, cwd=window.cwd_of_child, env=env_for_pager(provided)),
+                copy_colors_from=self.active_window,
             )
+            if w is not None and override_title is None:
+                # the title until the pager sets it, and if it resets it
+                w.default_title = w.child_title = title
+                w.title_updated()
+            if w is not None and with_images:
+                # The images are copied now, so that they are those the text
+                # places, and given to the pager when it is ready, as it then
+                # uses the screen it places them on, see Window.handle_overlay_ready()
+                w.screen.copy_images_for_pager(window.screen)
+            return w
         return None
 
     @ac('misc', 'Edit the kitty.conf config file in your favorite text editor')

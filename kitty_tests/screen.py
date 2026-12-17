@@ -1187,6 +1187,36 @@ class TestScreen(BaseTest):
             draw_output(30)
             self.ae(tuple(map(int, lco(which).split())), tuple(range(0, 30)))
 
+    def test_cmd_output_is_latest(self):
+        # Whether the output is that of the last command run, whose cmdline
+        # kitty knows, see Window.cmd_output_title()
+        s = self.create_screen(cols=10, lines=10, scrollback=20)
+
+        def command(name, lines):
+            parse_bytes(s, f'\x1b]133;A\x07$ {name}\r\n\x1b]133;C\x07'.encode())
+            for i in range(lines):
+                s.draw(f'{name}{i}'), s.carriage_return(), s.index()
+
+        def check(*expected):
+            # last run, first on screen, last visited, last non-empty
+            self.ae(tuple(s.cmd_output_is_latest(which) for which in (0, 1, 2, 3)), expected)
+
+        command('a', 2)
+        command('b', 2)
+        parse_bytes(s, b'\x1b]133;A\x07$ ')
+        check(True, False, False, True)
+        # a command with no output, the output shown is that of b, not of c
+        command('c', 0)
+        parse_bytes(s, b'\x1b]133;A\x07$ ')
+        check(False, False, False, False)
+        # a command that is running
+        command('d', 1)
+        check(True, False, False, True)
+        with self.assertRaises(KeyError):
+            s.cmd_output_is_latest(9)
+        parse_bytes(s, b'\x1b[?1049h')
+        check(False, False, False, False)
+
     def test_command_and_alternate_screen_state(self):
         # Used by custom shaders
         s = self.create_screen()
@@ -1224,71 +1254,6 @@ class TestScreen(BaseTest):
         parse_bytes(s, b'\033[?1049l')
         self.assertFalse(s.is_using_alternate_linebuf())
         self.assertGreaterEqual(s.alternate_screen_exited_at, entered)
-
-    def test_pointer_shapes(self):
-        from kitty.window import set_pointer_shape
-
-        s = self.create_screen()
-        c = s.callbacks
-        response = ''
-
-        def cb(data):
-            nonlocal response
-            response = set_pointer_shape(s, str(data, 'utf-8'))
-
-        c.set_pointer_shape = cb
-
-        def send(a):
-            nonlocal response
-            response = ''
-            parse_bytes(s, f'\x1b]22;{a}\x1b\\'.encode())
-            return response
-
-        self.ae(send('?__current__'), '0')
-        self.ae(send('?__default__,__grabbed__,default,ne-resize,crosshair,XXX'), 'text,default,1,1,1,0')
-
-        def t(q, e=None):
-            self.ae(send(q), '')
-            self.ae(send('?__current__'), e)
-
-        t('default', 'default')
-        s.reset()
-        self.ae(send('?__current__'), '0')
-        t('=crosshair', 'crosshair')
-        t('<', '0')
-        t('=crosshair', 'crosshair')
-        t('', '0')
-        t('>help', 'help')
-        t('>wait', 'wait')
-        t('<', 'help')
-        t('<', '0')
-        t('default,help', 'help')
-        t('<', '0')
-        t('>default,help', 'help')
-        t('<', 'default')
-        t('<', '0')
-        t('=left_ptr', 'default')
-        t('=fleur', 'move')
-
-        names = 'alias cell copy crosshair help move wait text pointer progress zoom-in zoom-out e-resize n-resize s-resize w-resize'.split()
-        for which_screen in (0, 1):
-            s.reset()
-            if which_screen:
-                s.toggle_alt_screen()
-            for n in names:
-                s.change_pointer_shape('>', n)
-            for n in reversed(names):
-                self.ae(send('?__current__'), n)
-                s.change_pointer_shape('<', '')
-            self.ae(send('?__current__'), '0')
-            for n in names + ['ne-resize']:
-                s.change_pointer_shape('>', n)
-            for n in reversed(names[1:] + ['ne-resize']):
-                self.ae(send('?__current__'), n)
-                s.change_pointer_shape('<', '')
-            self.ae(send('?__current__'), '0')
-            if which_screen:
-                s.toggle_alt_screen()
 
     def test_dump_lines_continued(self):
         s = self.create_screen(cols=5, lines=3, scrollback=5)

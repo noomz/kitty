@@ -118,7 +118,7 @@ func (self *View) match_marks(w *window, top, bottom int) map[int][]match_mark {
 		}
 		if !known {
 			// a line the search has not got to yet, or of which only some text is known
-			found = find_in_line(s.re, line, lt.text, found[:0])
+			found = find_in_line(s.re, line, lt.text, found[:0], -1)
 			matches = found
 		}
 		for _, m := range matches {
@@ -199,6 +199,19 @@ func (self *View) ShowMatch(m Match) error {
 	return self.clamp()
 }
 
+// The first cell of the match that was gone to, see ShowMatch(), ok is false
+// if there is none, or its cell is not known in the layout of the view
+func (self *View) CurrentMatchStart() (pos TextPos, ok bool) {
+	ca := self.current_at
+	switch {
+	case !self.has_current || ca.wrap != self.wrap || ca.wrap && ca.columns != self.columns:
+		return pos, false
+	case ca.wrap:
+		return TextPos{self.current.Line, ca.row, ca.column}, true
+	}
+	return TextPos{self.current.Line, 0, ca.column}, true
+}
+
 // Whether the match that was gone to is still shown, in the rows top up to
 // but not including bottom of the window, see ShowMatch()
 func (self *View) current_shown(w *window, top, bottom int) bool {
@@ -248,9 +261,18 @@ func (self *View) SearchFrom(forward bool) (Match, error) {
 
 // Scroll to show the line, counting from 0, at the top, or the last line if
 // there are fewer
-func (self *View) ScrollToLine(line int) error {
+func (self *View) ScrollToLine(line int) error { return self.ScrollToRow(line, 0) }
+
+// Show the row of the line first, both counting from zero, when lines are wrapped
+func (self *View) ScrollToRow(line, row int) error {
 	_, _, num_lines := self.src.State()
 	self.line, self.col = max(0, min(line, num_lines-1)), 0
+	if self.wrap && row > 0 {
+		self.set_skip(row)
+		if err := self.relayout(); err != nil {
+			return err
+		}
+	}
 	return self.clamp()
 }
 
