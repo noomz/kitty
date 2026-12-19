@@ -1424,6 +1424,10 @@ class TestScreen(BaseTest):
             'transparent_background_color1=?': False,
             'transparent_background_color1=nonsense': False,
             'nonsense=red': False,
+            # the kitty specific colors can only be queried
+            'url_color=red': False,
+            'url_color': False,
+            'scrollbar_track_color=': False,
         }.items():
             self.ae(color_control(ColorProfile(), 21, payload)[1], changed, payload)
 
@@ -1488,6 +1492,46 @@ class TestScreen(BaseTest):
         d = s.color_profile.as_dict()
         self.ae((d['cursor_text_color'], d['cursor']), (0x123456, 0xABCDEF))
         self.assertNotIn('cursor_text', d)
+
+        # the kitty specific colors, as kitty draws them for the window, which
+        # programs cannot set
+        from kitty.fast_data_types import patch_global_colors
+        from kitty.options.utils import scrollbar_color
+
+        opts = self.set_options(
+            {'url_color': Color(0x12, 0x34, 0x56), 'scrollbar_handle_color': scrollbar_color('foreground'), 'scrollbar_track_color': scrollbar_color('#00ff00')}
+        )
+        s.color_profile.reload_from_opts(opts)
+        kitty_keys = {'url_color': '?', 'scrollbar_handle_color': '?', 'scrollbar_track_color': '?'}
+        q(kitty_keys, {'url_color': Color(0x12, 0x34, 0x56), 'scrollbar_handle_color': s.color_profile.default_fg, 'scrollbar_track_color': Color(0, 255, 0)})
+        q({'url_color': 'red', 'scrollbar_track_color': ''})
+        q({'url_color': '?'}, {'url_color': Color(0x12, 0x34, 0x56)})
+        # the selection background, which is not defined for reverse video selections
+        opts = self.set_options({'scrollbar_handle_color': scrollbar_color('selection_background')})
+        s.color_profile.reload_from_opts(opts)
+        q({'scrollbar_handle_color': '?'}, {'scrollbar_handle_color': s.color_profile.highlight_bg})
+        s.color_profile.highlight_bg = None
+        q({'scrollbar_handle_color': '?'}, {'scrollbar_handle_color': ''})
+        # as changed by set-colors, even without --configured
+        patch_global_colors({'scrollbar_handle_color': scrollbar_color('#0000ff')}, False)
+        q({'scrollbar_handle_color': '?'}, {'scrollbar_handle_color': Color(0, 0, 255)})
+        # the colors of the tab bar, those of the options without a tab bar,
+        # otherwise those it draws, which set-colors changes
+        tab_keys = {'active_tab_foreground': '?', 'active_tab_background': '?', 'inactive_tab_foreground': '?', 'inactive_tab_background': '?'}
+        opts = self.set_options({'active_tab_background': Color(1, 2, 3), 'inactive_tab_foreground': Color(4, 5, 6)})
+        q(
+            tab_keys,
+            {
+                'active_tab_foreground': opts.active_tab_foreground,
+                'active_tab_background': Color(1, 2, 3),
+                'inactive_tab_foreground': Color(4, 5, 6),
+                'inactive_tab_background': opts.inactive_tab_background,
+            },
+        )
+        q({'active_tab_background': 'red', 'inactive_tab_foreground': ''})
+        drawn = {k: Color(i, i, i) for i, k in enumerate(tab_keys)}
+        response, changed = color_control(s.color_profile, 21, 'active_tab_background=?;inactive_tab_foreground=?', lambda: drawn)
+        self.ae((response, changed), ('21;active_tab_background=rgb:01/01/01;inactive_tab_foreground=rgb:02/02/02', False))
 
     def test_color_layers(self):
         from kitty.fast_data_types import COLOR_LAYER_GLOBAL, COLOR_LAYER_OVERRIDE, COLOR_LAYER_WINDOW, patch_color_profiles
@@ -1710,6 +1754,8 @@ class TestScreen(BaseTest):
         boss.args = SimpleNamespace(debug_rendering=False)
         boss.os_window_map = {}
         boss.window_id_map = {w.id: w for w in boss.all_windows}
+        boss.stored_background_image = ''
+        boss.stored_background_image_registered = False
         set_boss(boss)
         self.addCleanup(set_boss, None)
 

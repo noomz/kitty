@@ -3,10 +3,10 @@
 package pager
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -28,6 +28,12 @@ func load_config(opts *Options) (*Config, error) {
 	}
 	ans.KeyboardShortcuts = config.ResolveShortcuts(ans.KeyboardShortcuts)
 	ans.MouseShortcuts = config.ResolveMouseShortcuts(ans.MouseShortcuts)
+	if _, err := parse_jump_target(ans.Jump_target); err != nil {
+		return nil, err
+	}
+	if _, err := status_style_for(ans); err != nil {
+		return nil, err
+	}
 	return ans, nil
 }
 
@@ -61,6 +67,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	src := NewSource()
 	// only kitty gives the pager images, see images.go
 	src.SetTerminalImages(opts.Role == "scrollback")
+	// the language of the input, empty to detect it, see highlight.go
+	syntax, err := syntax_from_option(opts.Syntax)
+	if err != nil {
+		return 1, err
+	}
 	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers}
 	// the colors change with those of the terminal, see colors.go
 	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
@@ -75,9 +86,18 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		// the start is in the rows of the input, of which the first are read by fits_in_window()
 		in_opts.rows = app.set_start_rows()
 	}
-	// only regular files that are read once are highlighted, see read_input(),
-	// and not the text of a screen, which has wrap markers
-	highlight := opts.Syntax == "auto" && len(args) > 0 && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers
+	// only text that is read once is highlighted, and not the text of a
+	// screen, which has wrap markers, nor STDIN, unless its language is given,
+	// see highlight.go
+	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers {
+		app.file_opts.highlight, app.file_opts.syntax = true, syntax
+		// the path is used to detect the language, which is given for STDIN
+		path := "STDIN"
+		if len(args) > 0 {
+			path = args[0]
+		}
+		in_opts.highlight = &highlight_spec{path: path, syntax: syntax}
+	}
 	if opts.QuitIfOneScreen && !opts.Follow && len(args) < 2 {
 		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {
 			if err == nil {
@@ -86,13 +106,6 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 				_, err = src.WriteTo(os.Stdout)
 			}
 			return utils.IfElse(err == nil, 0, 1), err
-		}
-		if highlight {
-			// highlighting reads the file from its start
-			if _, err = input_file.Seek(0, io.SeekStart); err != nil {
-				return 1, err
-			}
-			src.Clear()
 		}
 	}
 	if len(args) > 0 {
@@ -106,9 +119,18 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	app.regex = opts.Regex
 	app.line_numbers = opts.LineNumbers
 	app.start_commands = start_commands
+	// the options of kitty.conf for the scrollbar and hyperlinks, read
+	// again when the window is focused, see kitty_conf.go
+	app.read_kitty_options = func() kitty_options { return read_kitty_options(conf, read_kitty_config) }
+	kitty_opts := app.read_kitty_options()
+	app.use_kitty_options(kitty_opts)
+	app.message = kitty_opts.message()
+	mouse_tracking := kitty_opts.mouse_tracking()
 	// The serials of the events are needed to ask the terminal to open hyperlinks
-	lp.MouseTrackingMode(loop.BUTTONS_AND_DRAG_MOUSE_TRACKING).DetailedMouseEvents().ReportKeySerials()
+	lp.MouseTrackingMode(mouse_tracking).DetailedMouseEvents().ReportKeySerials()
 	lp.OnInitialize = func() (string, error) {
+		// the scrollbar and the automatic colors are derived from them
+		lp.QueueWriteString(query_terminal_colors())
 		lp.SetCursorVisible(false)
 		lp.AllowLineWrapping(false)
 		lp.SetWindowTitle(name)
@@ -119,13 +141,11 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 			lp.SendOverlayReady()
 		}
 		// also queries the capabilities, the colors of the terminal, to
-		// highlight with, so the input is read once they are known
+		// highlight with, so the input is highlighted once they are known
 		if err := app.query_open_url_support(); err != nil {
 			return "", err
 		}
-		if !highlight {
-			app.start_reading(input_file, in_opts)
-		}
+		app.start_reading(input_file, in_opts)
 		if err := app.on_resize(loop.ScreenSize{}, loop.ScreenSize{}); err != nil {
 			return "", err
 		}
@@ -136,14 +156,12 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		if err := app.on_capabilities(); err != nil {
 			return err
 		}
-		if highlight {
-			highlight = false
-			// in the colors of the terminal, which it told of before it
-			// replied, see on_color_scheme_change()
-			app.file_opts.highlight = true
-			in_opts.highlight = app.highlighter(app.document, args[0])
-			app.start_reading(input_file, in_opts)
-		}
+		// in the colors of the terminal, which it told of before it
+		// replied, see on_color_scheme_change(), as did the replies to
+		// the query of its colors, which are used even if it did not
+		// reply to all of them, see on_escape_code()
+		app.update_colors()
+		app.on_colors_known()
 		// which waited for the reply, if the input was read before it
 		return app.run_start_commands()
 	}
@@ -155,6 +173,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		return ""
 	}
 	lp.OnColorSchemeChange = app.on_color_scheme_change
+	lp.OnFocusChange = app.on_focus_change
 	lp.OnResize = app.on_resize
 	lp.OnResumeFromStop = app.on_resume
 	lp.OnWakeup = app.on_wakeup
@@ -175,26 +194,40 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	if e := app.input_error.Load(); e != nil {
 		return 1, *e
 	}
-	if opts.DumpOnExit {
-		rows, err := app.view.RenderText()
-		if err == nil {
-			err = write_rows(rows)
-		}
-		if err != nil {
+	if opts.DumpOnExit != "none" {
+		if err = app.dump(opts.DumpOnExit == "full", os.Stdout); err != nil {
 			return 1, err
 		}
 	}
 	return
 }
 
-// Write the rows to STDOUT, one below the other
-func write_rows(rows []string) error {
-	var b strings.Builder
-	for _, row := range rows {
-		b.WriteString(row)
-		b.WriteString("\n")
+// Write the text of the document shown to w on quitting, as it is, so that
+// the terminal wraps its lines, all of it if full is set, else from its start
+// to the end of the last line shown, see --dump-on-exit
+func (self *app) dump(full bool, w io.Writer) error {
+	var b bytes.Buffer
+	if full {
+		if _, err := self.src.WriteTo(&b); err != nil {
+			return err
+		}
+	} else {
+		lines, err := self.view.LinesToEndOfShown()
+		if err != nil {
+			return err
+		}
+		if _, err = self.src.WriteLinesTo(&b, lines); err != nil {
+			return err
+		}
 	}
-	_, err := os.Stdout.WriteString(b.String())
+	if b.Len() > 0 && !bytes.HasSuffix(b.Bytes(), []byte{'\n'}) {
+		b.WriteByte('\n')
+	}
+	if bytes.IndexByte(b.Bytes(), 0x1b) > -1 {
+		// formatting or a hyperlink left on would apply to what comes after
+		b.WriteString("\x1b[m\x1b]8;;\x1b\\")
+	}
+	_, err := w.Write(b.Bytes())
 	return err
 }
 
@@ -226,6 +259,8 @@ func fits_in_window(f *os.File, src *Source, opts input_options) (fits bool, err
 // wrapped, as the terminal wraps them when the input is written to it
 func fits_in_size(src *Source, columns, height uint) (bool, error) {
 	v := NewView(src, false)
+	// only whether it is at the end is needed
+	v.no_row_count = true
 	if err := v.SetSize(columns, height); err != nil {
 		return false, err
 	}

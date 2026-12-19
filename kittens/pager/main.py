@@ -54,6 +54,149 @@ colors, the files are highlighted again in the other scheme.
 """,
 )
 
+opt(
+    'scrollbar',
+    'kitty',
+    choices=('kitty', 'yes', 'no'),
+    long_text="""
+Show a scrollbar at the right edge of the window, drawn with the
+:doc:`graphics protocol </graphics-protocol>`, that looks and behaves like the
+scrollbar of kitty windows. Its appearance and behavior are controlled by the
+:opt:`scrollbar <kitty.scrollbar>` options in :file:`kitty.conf`.
+A value of :code:`kitty` means show the scrollbar when :opt:`kitty.scrollbar`
+says to, with the view being scrolled meaning that it is not at the end of the
+text. A value of :code:`yes` means always show it when the text does not fit in
+the window and :code:`no` means never show it.
+""",
+)
+
+opt(
+    'scrollbar_search_marks',
+    'yes',
+    option_type='to_bool',
+    long_text="""
+Show marks on the scrollbar where the matches of a search are, see
+:opt:`scrollbar_mark_color <kitten-pager.scrollbar_mark_color>`.
+While a search has matches, the scrollbar is shown even when it would otherwise
+be shown only when the view is scrolled, see :opt:`scrollbar <kitten-pager.scrollbar>`.
+""",
+)
+
+opt(
+    'incremental_search',
+    'yes',
+    option_type='to_bool',
+    long_text="""
+Search as the text to search for is typed, as with :code:`less --incsearch`.
+Every change to the text goes to its first match from the rows shown before the
+search was started, and highlights its matches. Pressing :kbd:`Esc` goes back
+to what was shown before, along with the previous search, if any, and pressing
+:kbd:`Enter` keeps the search. While typing, a search with a :code:`*` before
+the text, that goes on to the next file, only searches the current file, the
+search goes on to the other files when :kbd:`Enter` is pressed. Text that is
+not a valid search yet, such as a regular expression that is not typed in
+full, shows what was shown before the search.
+""",
+)
+
+opt(
+    'incremental_filter',
+    'yes',
+    option_type='to_bool',
+    long_text="""
+Show only the lines that match the pattern to filter with, typed after
+pressing :kbd:`&`, as it is typed. Pressing :kbd:`Esc` goes back to the lines shown before, and
+pressing :kbd:`Enter` keeps the filter. A pattern that is not valid yet, such
+as a regular expression that is not typed in full, shows the lines shown
+before.
+""",
+)
+
+opt(
+    'jump_target',
+    '1',
+    long_text="""
+The row of the window at which the line gone to by a jump is shown, as with
+:code:`less --jump-target`. The jumps are those to a match of a search, to a
+line number, such as with :kbd:`g` after a count, and to a percentage of the
+text. The row can be a number, counting from :code:`1` for the top row, or a
+negative number, counting from :code:`-1` for the bottom row. It can also be a
+fraction of the height of the window, starting with a decimal point, such as
+:code:`.5` for its middle, or a percentage of it, such as :code:`50%`. Near the
+start and the end of the text, the line can be shown above or below the row.
+When the row is below the top, a repeated search, such as with :kbd:`n` or
+:kbd:`N`, that is not from the match that was gone to, as it is no longer shown,
+starts after the line at the row, going forward, or before it, going backward,
+as in :program:`less`. As for any option, it can be set on the command line
+with :option:`--override <kitty +kitten pager --override>`, such as with
+:code:`-o jump_target=.5`.
+""",
+)
+
+egr()  # }}}
+
+# status {{{
+agr('status', 'Status line')
+
+opt(
+    'status_style',
+    'powerline',
+    choices=('powerline', 'fade', 'separator', 'slant'),
+    long_text="""
+The style of the segments of the status line, the name of the text, its
+position and the key of the help, as for the :opt:`tab_bar_style
+<kitty.tab_bar_style>` of kitty, can be one of:
+
+:code:`powerline`
+    The segments are a continuous line with "fancy" separators. (See also
+    :opt:`status_powerline_style <kitten-pager.status_powerline_style>`)
+:code:`fade`
+    The edges of each segment fade into the background. (See also
+    :opt:`status_fade <kitten-pager.status_fade>`)
+:code:`separator`
+    The segments are separated by a configurable separator. (See also
+    :opt:`status_separator <kitten-pager.status_separator>`)
+:code:`slant`
+    The segments look like the tabs in a physical file.
+
+The separators are drawn by kitty itself, they do not need a font that has them.
+""",
+)
+
+opt(
+    'status_powerline_style',
+    'angled',
+    choices=('angled', 'round', 'slanted'),
+    long_text="""
+The separators of the segments of the status line with :code:`powerline` as
+the :opt:`status_style <kitten-pager.status_style>`, as for the
+:opt:`tab_powerline_style <kitty.tab_powerline_style>` of kitty, can be one of:
+:code:`angled`, :code:`slanted`, :code:`round`.
+""",
+)
+
+opt(
+    'status_fade',
+    '0.25 0.5 0.75 1',
+    long_text="""
+How each segment of the status line fades into the background with
+:code:`fade` as the :opt:`status_style <kitten-pager.status_style>`, as for
+the :opt:`tab_fade <kitty.tab_fade>` of kitty. Each number, from zero to one,
+is how much of the color of the segment is in a cell at its edges, starting
+with the outermost. The number of numbers is the number of cells at each edge.
+""",
+)
+
+opt(
+    'status_separator',
+    '" ┇"',
+    long_text="""
+The separator between the segments of the status line with :code:`separator`
+as the :opt:`status_style <kitten-pager.status_style>`, as for the
+:opt:`tab_separator <kitty.tab_separator>` of kitty. Surround it with quotes
+to have spaces at its edges.
+""",
+)
 egr()  # }}}
 
 # colors {{{
@@ -67,39 +210,163 @@ palette of the terminal, so that it suits the colors of the terminal. The
 options prefixed with :code:`dark_` are used when the colors of the terminal are
 dark, the others when they are light. When the terminal switches between light
 and dark colors, the colors change with it.
+
+Most colors can also be :code:`auto`, the default, for colors that follow those
+of the terminal, which it is asked for, or the settings of :file:`kitty.conf`,
+as each option says. A foreground of :code:`auto` is whichever of the
+foreground or background of the terminal, black or white, is readable on its
+background, in that order.
 """,
 )
 
 
-def color_opt(name: str, light: str, dark: str = '', long_text: str = '') -> None:
-    opt(name, light, option_type='to_color_or_index', long_text=long_text)
-    opt(f'dark_{name}', dark or light, option_type='to_color_or_index')
+def color_opt(name: str, light: str, dark: str = '', long_text: str = '', auto: bool = False) -> None:
+    option_type = 'to_color_or_index_or_auto' if auto else 'to_color_or_index'
+    opt(name, light, option_type=option_type, long_text=long_text)
+    opt(f'dark_{name}', dark or light, option_type=option_type)
 
 
-color_opt('search_fg', 'black', long_text='The colors of the matches of a search')
-color_opt('search_bg', '#9a9a9a')
-color_opt('current_match_fg', 'black', long_text='The colors of the match of a search that was gone to')
-color_opt('current_match_bg', '#f9d71c')
-color_opt('select_fg', 'white', long_text='The colors of the text that is selected')
-color_opt('select_bg', '#2c599c')
+color_opt(
+    'match_color',
+    'auto',
+    auto=True,
+    long_text="""
+The color the colors of matches of a search are derived from, when they are
+:code:`auto`. With :code:`auto`, it is the yellow of the palette of the
+terminal, :code:`color3`, unless that is too close to the background or is not
+a color, as in a grayscale theme, when a fixed amber is used instead. For
+example, use :code:`4` for the blue of the palette.
+""",
+)
+color_opt(
+    'search_fg',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the matches of a search. A background of :code:`auto` is
+:opt:`match_color <kitten-pager.match_color>` mixed into the background of the
+terminal, as a tint.
+""",
+)
+color_opt('search_bg', 'auto', auto=True)
+color_opt(
+    'current_match_fg',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the match of a search that was gone to. A background of
+:code:`auto` is :opt:`match_color <kitten-pager.match_color>`.
+""",
+)
+color_opt('current_match_bg', 'auto', auto=True)
+color_opt(
+    'select_fg',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the text that is selected. With :code:`auto`, they are the
+selection colors of the terminal, :opt:`selection_foreground and
+selection_background <kitty.selection_foreground>`, unless the background is too
+close to the colors of matches, when it is a fixed blue.
+""",
+)
+color_opt('select_bg', 'auto', auto=True)
+color_opt(
+    'hint_fg',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the labels of the hyperlinks to choose from, after pressing
+:kbd:`o`. A background of :code:`auto` is
+:opt:`match_color <kitten-pager.match_color>`.
+""",
+)
+color_opt('hint_bg', 'auto', auto=True)
+color_opt(
+    'link_color',
+    'auto',
+    auto=True,
+    long_text="""
+The color of the underline of the hyperlink under the mouse. With :code:`auto`,
+it is :opt:`url_color <kitty.url_color>` of :file:`kitty.conf`.
+""",
+)
+color_opt(
+    'scrollbar_mark_color',
+    'auto',
+    auto=True,
+    long_text="""
+The color of the marks of the matches of a search on the scrollbar, see
+:opt:`scrollbar_search_marks <kitten-pager.scrollbar_search_marks>`. With
+:code:`auto`, it is :opt:`search_bg <kitten-pager.search_fg>`, if that is set to a color,
+otherwise :opt:`match_color <kitten-pager.match_color>`, at full strength.
+""",
+)
+color_opt(
+    'scrollbar_current_mark_color',
+    'auto',
+    auto=True,
+    long_text="""
+The color of the mark of the match that was gone to on the scrollbar, which is
+taller than the others. With :code:`auto`, it is the background of the match
+that was gone to, see :opt:`current_match_bg <kitten-pager.current_match_fg>`.
+""",
+)
+color_opt(
+    'scrollbar_handle_color',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the handle and the track of the scrollbar. With :code:`auto`, they
+are :opt:`scrollbar_handle_color <kitty.scrollbar_handle_color>` and
+:opt:`scrollbar_track_color <kitty.scrollbar_track_color>` of :file:`kitty.conf`.
+Their opacity is that of :file:`kitty.conf`.
+""",
+)
+color_opt('scrollbar_track_color', 'auto', auto=True)
 color_opt(
     'status_fg',
-    'white',
+    'auto',
+    auto=True,
     long_text="""
-The colors of the name of the text, at the left of the status line. The mode of
-cursor mode, when it is on, is shown before it, in the colors of
+The colors of the name of the text, at the left of the status line. When both
+are :code:`auto`, they are the colors of the active tab of the tab bar of kitty,
+:opt:`active_tab_foreground and active_tab_background
+<kitty.active_tab_foreground>`, so that the status line looks like the tab bar.
+In terminals that do not report those colors, a background of :code:`auto` is
+the blue of the palette of the terminal, :code:`color4`, unless that is too
+close to the background or is not a color, as in a grayscale theme, when a fixed
+blue is used instead.
+""",
+)
+color_opt('status_bg', 'auto', auto=True)
+color_opt(
+    'status_dim_fg',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the position in the text, after its name, and of the key of the
+help, at the right of the status line. When both are :code:`auto`, they are
+the colors of the inactive tabs of the tab bar of kitty,
+:opt:`inactive_tab_foreground and inactive_tab_background
+<kitty.active_tab_foreground>`. In terminals that do not report those
+colors, a background of :code:`auto` is the foreground of the terminal mixed
+into its background, a shade that is a little different from the background.
+""",
+)
+color_opt('status_dim_bg', 'auto', auto=True)
+color_opt(
+    'status_mode_fg',
+    'auto',
+    auto=True,
+    long_text="""
+The colors of the mode of cursor mode, when it is on, before the name of the
+text in the status line. With :code:`auto`, they are those of
 :opt:`current_match_fg <kitten-pager.current_match_fg>` and
 :opt:`current_match_bg <kitten-pager.current_match_bg>`.
 """,
 )
-color_opt('status_bg', '#3a6aad')
-color_opt(
-    'status_dim_fg',
-    '#333333',
-    '#d0d0d0',
-    long_text='The colors of the position in the text, after its name, and of the key of the help, at the right of the status line',
-)
-color_opt('status_dim_bg', '#d6d6d6', '#4a4a4a')
+color_opt('status_mode_bg', 'auto', auto=True)
 egr()  # }}}
 
 # mouse {{{
@@ -274,6 +541,9 @@ search backward, rather than from the rows shown, and a :code:`*` goes on to the
 next file, or the previous one, when there are no more matches in the file shown,
 as :kbd:`alt+n` does, when more than one file is shown. Press :kbd:`ctrl+k` while
 typing to highlight the matches without going to the first one.
+
+The text is searched for as it is typed, unless :opt:`incremental_search
+<kitten-pager.incremental_search>` is off.
 """,
 )
 map('Search backward', 'search_backward --allow-fallback=shifted,ascii ? start_search backward')
@@ -285,6 +555,8 @@ Type text and press :kbd:`Enter` to show only the lines that have it, as
 :kbd:`&` does in :program:`less`, or those that do not, if it starts with
 :code:`!`. It is found as for a search, :kbd:`ctrl+r` switches to a regular
 expression. Press :kbd:`Enter` without typing text to show all the lines again.
+The lines are filtered as the text is typed, unless :opt:`incremental_filter
+<kitten-pager.incremental_filter>` is off.
 """,
 )
 map('Scroll to next match', 'next_match --allow-fallback=shifted,ascii n next_match next')
@@ -407,9 +679,15 @@ shown.
 
 
 --dump-on-exit -X
-type=bool-set
-Write the rows shown to the terminal on quitting, so that they stay on it
-after the pager is gone, as with :code:`less -X`.
+default=none
+choices=none,full,to-current
+What to write to the terminal on quitting, so that it stays on it after the
+pager is gone. With :code:`full`, all of the text, as much of it as was read,
+for instance, for help text, with :code:`to-current`, the text from its start
+to the end of the last line shown, as with :code:`less -X`, that is, the lines
+that were paged through, for the output of :program:`git`, for instance. The
+text is written as it is, with its lines wrapped by the terminal, and with the
+filter applied, if any.
 
 
 --chop-long-lines -S
@@ -477,10 +755,16 @@ window.
 
 --syntax
 default=auto
-choices=auto,never
 Whether to highlight the syntax of a file, when it is source code that is not
-too large and has no escape codes of its own. Text that is read from STDIN or
-followed is never highlighted. The colors are set by :opt:`pygments_style
+too large and has no escape codes of its own. With :code:`auto`, the language
+of a file is detected from its name and contents, and text that is read from
+STDIN is not highlighted. With :code:`never`, nothing is highlighted. Otherwise,
+it is the language to highlight all of the text in, which is then highlighted
+even when read from STDIN, as the name of the language, such as
+:code:`python`, or the extension of the names of its files, such as
+:code:`py`, and if the text cannot be highlighted, the reason is shown in
+the status line. The text is shown as it is read, and highlighted once all of
+it has been read. Text that is followed is never highlighted. The colors are set by :opt:`pygments_style
 <kitten-pager.pygments_style>` and :opt:`dark_pygments_style
 <kitten-pager.dark_pygments_style>`.
 

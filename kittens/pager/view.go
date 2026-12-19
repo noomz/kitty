@@ -65,8 +65,22 @@ type View struct {
 	// The columns of a row that are selected, see SetSelection()
 	selection_bounds func(line, row, max_x int) (start, end int)
 	selection_style  func(*vt.CellStyle)
+	// The cell the mouse is over, in the columns and rows of RowInfo, the
+	// cells of the hyperlink there, if any, having their style changed by
+	// hover_style, if not nil, see SetHover()
+	hover_x, hover_y int
+	hover_style      func(*vt.CellStyle)
 	// The size of a cell in pixels, zero if not known, in which case no images are shown
 	cell_width, cell_height int
+	// Counts the rows of the input, see rows.go, and is called by the
+	// goroutine counting them when it is done, nil for counting them
+	// when they are needed instead, as in tests
+	rows         *row_counter
+	rows_counted func()
+	// Whether the rows are not counted, for a view that is rendered once
+	no_row_count bool
+	// The row at which the line gone to by a jump is shown
+	jump_target jump_target
 }
 
 // Set the size of a cell in pixels, for laying out images
@@ -563,6 +577,12 @@ type Frame struct {
 	Status string
 	// Whether the last row of the input is shown
 	AtEnd bool
+	// The number of lines of the input
+	NumLines int
+	// The first row shown, counting from the first row of the input, and the
+	// number of rows of the input, if they are counted, see rows.go
+	FirstRow, NumRows int
+	RowsCounted       bool
 	// What is in the rows, one for each row that has text
 	Info []RowInfo
 	// The images shown, see images.go
@@ -583,21 +603,20 @@ func (self *View) RenderColumns(from, limit uint) ([]string, error) {
 	return w.rect_restyled(top, bottom, x+min(from, self.columns), x+min(limit, self.columns), restyle), nil
 }
 
-// The rows shown, as for Frame.Rows, without the highlights of the search
-// and the selection, and without the blank cells after their text, for
-// writing them to the terminal one below the other, as the text the pager
-// leaves on it
-func (self *View) RenderText() ([]string, error) {
+// The number of lines up to the end of the last line shown, the lines of
+// the input from the start that are written to the terminal on quitting
+// with --dump-on-exit=to-current
+func (self *View) LinesToEndOfShown() (int, error) {
 	w, top, err := self.parse_shown()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	bottom := top + int(self.height)
-	if self.wrap {
-		return w.text_rect(top, bottom, 0, w.layout.columns), nil
+	bottom := min(top+int(self.height), w.num_rows())
+	if bottom <= top {
+		return 0, nil
 	}
-	x := uint(self.x - w.layout.origin)
-	return w.text_rect(top, bottom, x, x+self.columns), nil
+	line, _ := w.line_of_row(bottom - 1)
+	return line + 1, nil
 }
 
 // What to show of the input
@@ -618,11 +637,18 @@ func (self *View) Render() (ans Frame, err error) {
 	ans.AtEnd = w.num_rows() <= bottom
 	ans.Images = self.images_shown(w, top)
 	_, size, num_lines := self.src.State()
+	ans.NumLines = num_lines
+	if ans.FirstRow, ans.NumRows, ans.RowsCounted, err = self.row_position(w, len(ans.Rows)); err != nil {
+		return ans, err
+	}
 	switch {
 	case size == 0:
 		ans.Status = "(empty)"
 	case ans.AtEnd:
 		ans.Status = "(END)"
+	case ans.RowsCounted:
+		// the percentage of the rows down to the last one shown
+		ans.Status = fmt.Sprintf("%d%%", 100*(ans.FirstRow+max(1, len(ans.Rows)))/max(1, ans.NumRows))
 	default:
 		last, _ := w.line_of_row(max(top, bottom-1))
 		ans.Status = fmt.Sprintf("%d%%", 100*(last+1)/max(1, num_lines, last+1))

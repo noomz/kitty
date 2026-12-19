@@ -203,7 +203,7 @@ def build_kitty() -> None:
     run(cmd)
 
 
-def test_kitty() -> None:
+def test_kitty(race: bool = False) -> None:
     if is_macos:
         run('ulimit -c unlimited')
         run('sudo chmod -R 777 /cores')
@@ -212,7 +212,8 @@ def test_kitty() -> None:
             # See the comment for ASAN_OPTIONS in kitty_tests/main.py
             os.environ['ASAN_OPTIONS'] = 'detect_leaks=0:use_userspace_mutexes=1'
     set_slangc()
-    run('./test.py', print_crash_reports=True)
+    # The Go race detector is slow, so only use it in the test jobs, not when packaging
+    run('./test.py --race' if race else './test.py', print_crash_reports=True)
 
 
 def package_kitty() -> None:
@@ -322,6 +323,7 @@ IGNORED_DEPENDENCY_CVES = [
     'CVE-2026-115791',  # fixed only in unreleased python
     'CVE-2026-19552',  # fixed only in unreleased python
     'CVE-2026-107784',  # fixed only in unreleased python
+    'CVE-2026-147483',  # http.client response splitting fixed only in unreleased python and unused by us anyway
     # github.com/nwaples/rardecode/v2
     'CVE-2025-11579',  # rardecode is version 2.2.1, not vulnerable
 ]
@@ -372,7 +374,7 @@ def main() -> None:
         test_kitty()
         package_kitty()
     elif action == 'test':
-        test_kitty()
+        test_kitty(race=True)
     elif action == 'govulncheck':
         subprocess.check_call(['go', 'install', 'golang.org/x/vuln/cmd/govulncheck@latest'])
         subprocess.check_call(['govulncheck', '-mode=binary', 'kitty/launcher/kitten'])

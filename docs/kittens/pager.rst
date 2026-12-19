@@ -31,7 +31,9 @@ Some of its features:
   :ref:`cursor mode <pager_cursor_mode>`, and copy it to the clipboard
 
 * Click hyperlinks, or open them with the keyboard, by pressing :kbd:`o` and
-  then the label of a link
+  then the label of a link. As in kitty, the hyperlink under the mouse is
+  underlined, following the :opt:`underline_hyperlinks` and :opt:`url_color`
+  options of :file:`kitty.conf`, and the mouse pointer changes shape over it
 
 * Show images, both those transmitted in the text and, as the
   :opt:`scrollback_pager` of kitty, those of the scrollback
@@ -102,7 +104,7 @@ Keys                                        Action
 :kbd:`;` :kbd:`,`                           Repeat the last of those moves, or in the other direction
 :kbd:`*` :kbd:`#`                           Search for the word of the cursor, forward or backward
 :kbd:`{` :kbd:`}`                           Move to the empty line before or after the paragraph
-:kbd:`%`                                    Move to the bracket that matches the next one in the line, or to the percentage of the lines typed before
+:kbd:`%`                                    Move to the bracket that matches the next one in the line, or to the percentage of the text typed before
 :kbd:`gg` :kbd:`G`                          Move to the first or last line, or the line of the number typed before
 :kbd:`H` :kbd:`M` :kbd:`L`                  Move to the top, middle or bottom of the window
 :kbd:`ctrl+e` :kbd:`ctrl+y`                 Scroll by a line, the cursor staying on its text
@@ -167,12 +169,12 @@ It has the functionality of :program:`less` that kitty needs, with options of
 its own, which are not those of :program:`less`, though some have the same
 letters. :option:`-F <kitty +kitten pager --quit-if-one-screen>` writes text
 that fits in the window to the terminal as it is, rather than showing it,
-:option:`-X <kitty +kitten pager --dump-on-exit>` leaves the text shown on the
-terminal after quitting, and :option:`-S <kitty +kitten pager
+:option:`--dump-on-exit=to-current <kitty +kitten pager --dump-on-exit>`
+leaves the text paged through on the terminal after quitting, and :option:`-S <kitty +kitten pager
 --chop-long-lines>` cuts long lines. So, for the output of git, for instance,
 which is often short, use::
 
-    git config --global core.pager 'kitten pager -FX'
+    git config --global core.pager 'kitten pager -F --dump-on-exit=to-current'
 
 The major differences from :program:`less`:
 
@@ -187,8 +189,8 @@ The major differences from :program:`less`:
   expression, the other way round from :program:`less`
 * A number typed before :kbd:`d`, :kbd:`u`, :kbd:`z` or :kbd:`w` is used
   once, it is not remembered
-* The options are its own, :code:`LESS` in the environment is not read, and :option:`-X <kitty
-  +kitten pager --dump-on-exit>` writes the rows shown to the terminal after
+* The options are its own, :code:`LESS` in the environment is not read, and :option:`--dump-on-exit
+  <kitty +kitten pager --dump-on-exit>` writes the text to the terminal after
   quitting, rather than not using the alternate screen
 
 

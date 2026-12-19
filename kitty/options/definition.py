@@ -1134,7 +1134,7 @@ A comma separated list of actions to take when pasting or dropping text into the
 The supported paste actions are:
 
 :code:`quote-urls-at-prompt`:
-    If the text being pasted is a URL and the cursor is at a shell prompt,
+    If the text being pasted is a URL that needs quoting and the cursor is at a shell prompt,
     automatically quote the URL (needs :opt:`shell_integration`).
 :code:`replace-dangerous-control-codes`
     Replace dangerous control codes from pasted text, without confirmation.
@@ -2787,6 +2787,8 @@ The syntax for specifying colors is: :code:`color@opacity`, where the :code:`@op
 part is optional. When unspecified, the value of :opt:`background_opacity` is used. For example::
 
     transparent_background_colors red@0.5 #00ff00@0.3
+
+A value of :code:`none` means no colors, the default.
 
 Note that you must also set :opt:`background_opacity` to something less than 1 for this setting to work properly.
 """,

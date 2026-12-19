@@ -79,6 +79,7 @@ from .fast_data_types import (
     get_window_logo_settings_if_not_default,
     glfw_get_keyboard_repeat_interval,
     glfw_get_system_color_theme,
+    global_queryable_colors,
     is_css_pointer_name_valid,
     is_modifier_key,
     is_os_window_focused,
@@ -110,7 +111,7 @@ from .options.types import Options
 from .options.utils import mouse_wheel_buttons
 from .program_status import ProgramStatus
 from .progress import Progress
-from .rgb import to_color
+from .rgb import color_from_int, to_color
 from .terminfo import get_capabilities
 from .types import CloseEvent, MouseEvent, NeighborsMap, OverlayType, WindowGeometry, ac, run_once
 from .typing_compat import BossType, ChildType, EdgeLiteral, TabType, TypedDict
@@ -705,7 +706,37 @@ def transparent_background_color_control(cp: ColorProfile, responses: list[tuple
     return False
 
 
-def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '') -> tuple[str, bool]:
+# The kitty specific keys of OSC 21, see docs/color-stack.rst
+kitty_tab_bar_colors = ('active_tab_foreground', 'active_tab_background', 'inactive_tab_foreground', 'inactive_tab_background')
+kitty_queryable_colors = frozenset(('url_color', 'scrollbar_handle_color', 'scrollbar_track_color') + kitty_tab_bar_colors)
+# The colors of the tab bar of the OS window of a window, as it draws them
+TabBarColors = Callable[[], dict[str, Color]]
+
+
+def queryable_color(cp: ColorProfile, key: str, tab_bar_colors: TabBarColors | None = None) -> Color | None:
+    # The color of one of kitty_queryable_colors as kitty draws it for the
+    # window of the color profile. The scrollbar colors can be the foreground or
+    # the selection background of the window, see scrollbar_color() in
+    # shaders.c, the latter is None when selections are in reverse video. The
+    # tab bar colors are those of the tab bar of its OS window, which set-colors
+    # changes, or those of the options, if it has none.
+    if key in kitty_tab_bar_colors:
+        if tab_bar_colors is not None:
+            return tab_bar_colors()[key]
+        c: Color = getattr(get_options(), key)
+        return c
+    val = global_queryable_colors()[key]
+    if key == 'url_color':
+        return color_from_int(val)
+    match val & 0xFF:
+        case 0:
+            return cp.default_fg
+        case 1:
+            return cp.highlight_bg
+    return color_from_int(val >> 8)
+
+
+def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview = '', tab_bar_colors: TabBarColors | None = None) -> tuple[str, bool]:
     # OSC 21, returns the payload of the reply, if any, and whether any colors
     # were changed
     if isinstance(value, (bytes, memoryview)):
@@ -719,6 +750,9 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
         # The field name is base64 encoded rather than echoed verbatim, otherwise
         # this escape code could be abused to make the terminal emit arbitrary text
         responses.append(('unknown', base64_encode(key).decode('ascii')))
+
+    def serialize_color(c: Color | None) -> str:
+        return '' if c is None else f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}'
 
     for rec in value.split(';'):
         key, sep, val = rec.partition('=')
@@ -735,6 +769,12 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
             else:
                 mark_unknown(key)
             continue
+        if key in kitty_queryable_colors:
+            # kitty specific colors, of global options, which programs can only
+            # query, setting or resetting them is ignored
+            if sep == '=' and val == '?':
+                responses.append((key, serialize_color(queryable_color(cp, key, tab_bar_colors))))
+            continue
         attr = {
             'foreground': 'default_fg',
             'background': 'default_bg',
@@ -748,9 +788,6 @@ def color_control(cp: ColorProfile, code: int, value: str | bytes | memoryview =
         if not attr and not 0 <= colnum <= 255:
             mark_unknown(key)
             continue
-
-        def serialize_color(c: Color | None) -> str:
-            return '' if c is None else f'rgb:{c.red:02x}/{c.green:02x}/{c.blue:02x}'
 
         if sep == '=':
             if val == '?':
@@ -2235,13 +2272,22 @@ class Window:
 
     def color_control(self, code: int, value: str | bytes | memoryview = '') -> None:
         bg_before = self.screen.color_profile.default_bg
-        response, changed = color_control(self.screen.color_profile, code, value)
+        response, changed = color_control(self.screen.color_profile, code, value, self.tab_bar_colors)
         if response:
             self.screen.send_escape_code_to_child(ESC_OSC, response)
         if changed:
             self.screen.mark_as_dirty()
             if self.screen.color_profile.default_bg != bg_before:
                 get_boss().default_bg_changed_for(self.id, via_escape_code=True)
+
+    def tab_bar_colors(self) -> dict[str, Color]:
+        # The colors of the tab bar of the OS window, as it draws them, or
+        # those of the options, if it has none
+        tm = get_boss().os_window_map.get(self.os_window_id)
+        if tm is None:
+            opts = get_options()
+            return {k: getattr(opts, k) for k in kitty_tab_bar_colors}
+        return tm.tab_bar.current_colors
 
     def set_dynamic_color(self, code: int, value: str | bytes | memoryview = '') -> None:
         if isinstance(value, (bytes, memoryview)):

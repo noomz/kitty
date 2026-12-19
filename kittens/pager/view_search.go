@@ -5,6 +5,7 @@ package pager
 import (
 	"fmt"
 
+	"github.com/kovidgoyal/kitty/tools/utils"
 	"github.com/kovidgoyal/kitty/tools/vt"
 )
 
@@ -43,8 +44,48 @@ func (self *View) SetSelection(bounds func(line, row, max_x int) (start, end int
 	self.selection_bounds, self.selection_style = bounds, style
 }
 
-// The function changing the style of the cells of the selection and of the
-// matches of the search in the rows top up to but not including bottom of
+// Change the style of the cells of the hyperlink shown at the cell x, y, in
+// the columns and rows of RowInfo, with style, along with those of the same
+// hyperlink in the other rows shown. nil for no hyperlink to change.
+func (self *View) SetHover(x, y int, style func(*vt.CellStyle)) {
+	self.hover_x, self.hover_y, self.hover_style = x, y, style
+}
+
+// The cells of the rows shown, by the row of the window, in its columns, of
+// the hyperlink at the cell the mouse is over, see SetHover()
+func (self *View) hover_marks(w *window, top int, info []RowInfo) (ans map[int][]row_link) {
+	if self.hover_style == nil || self.hover_y < 0 || self.hover_y >= len(info) {
+		return nil
+	}
+	var id uint16
+	for _, l := range info[self.hover_y].links {
+		if int(l.first) <= self.hover_x && self.hover_x <= int(l.last) {
+			id = l.id
+			break
+		}
+	}
+	if id == 0 {
+		return nil
+	}
+	// the columns of the links are those of the view
+	x_shown := uint(0)
+	if !self.wrap {
+		x_shown = uint(self.x - w.layout.origin)
+	}
+	ans = map[int][]row_link{}
+	for i, ri := range info {
+		for _, l := range ri.links {
+			if l.id == id {
+				l.first, l.last = l.first+x_shown, l.last+x_shown
+				ans[top+i] = append(ans[top+i], l)
+			}
+		}
+	}
+	return
+}
+
+// The function changing the style of the cells of the selection, of the
+// hyperlink the mouse is over and of the matches of the search in the rows top up to but not including bottom of
 // the window, whose info is that, nil if there are none. The matches found
 // by the search are offsets in the text of a line, see line_text, so they are
 // used for the lines the window has from their start. For the other lines,
@@ -70,10 +111,11 @@ func (self *View) restyle(w *window, top, bottom int, info []RowInfo) func(row i
 			}
 		}
 	}
-	if len(marks) == 0 && len(selected) == 0 {
+	hovered := self.hover_marks(w, top, info)
+	if len(marks) == 0 && len(selected) == 0 && len(hovered) == 0 {
 		return nil
 	}
-	return func(row int, x uint, style *vt.CellStyle) {
+	colorize := func(row int, x uint, style *vt.CellStyle) {
 		if b, ok := selected[row]; ok && b.start <= int(x) && int(x) <= b.end {
 			self.selection_style(style)
 			return
@@ -85,6 +127,17 @@ func (self *View) restyle(w *window, top, bottom int, info []RowInfo) func(row i
 				} else {
 					self.match_style(style)
 				}
+				return
+			}
+		}
+	}
+	return func(row int, x uint, style *vt.CellStyle) {
+		colorize(row, x, style)
+		// the underline of a hyperlink is shown with the colors of the
+		// selection and of the matches, which it does not change
+		for _, l := range hovered[row] {
+			if l.first <= x && x <= l.last {
+				self.hover_style(style)
 				return
 			}
 		}
@@ -176,8 +229,9 @@ func (self *View) position_in_line(line, offset int) (row, column int, ok bool) 
 }
 
 // Make the match the current one, highlighted differently from the others,
-// and scroll to show it, its row at the top, if it is still in the input,
-// and, when lines are not wrapped, sideways to show its start, if needed
+// and scroll to show it, its row at the jump target, see jump_target, if it
+// is still in the input, and, when lines are not wrapped, sideways to show
+// its start, if needed
 func (self *View) ShowMatch(m Match) error {
 	self.current, self.has_current = m, true
 	row, column, ok := self.position_in_line(m.Line, m.Start)
@@ -196,7 +250,7 @@ func (self *View) ShowMatch(m Match) error {
 		}
 		self.current_at = match_position{column: column}
 	}
-	return self.clamp()
+	return self.show_at_target()
 }
 
 // The first cell of the match that was gone to, see ShowMatch(), ok is false
@@ -237,9 +291,11 @@ func (self *View) current_shown(w *window, top, bottom int) bool {
 // Where to look for the next match from, as less and vim do: the match that
 // was gone to, if it is still shown, otherwise the top of the rows shown,
 // going forward, or their bottom, going backward, so that what is found
-// after scrolling is near what is shown. A match with Start -1 is before the
-// matches in its line, see Search.next().
-func (self *View) SearchFrom(forward bool) (Match, error) {
+// after scrolling is near what is shown. A search that is repeated, with a
+// jump target below the top row, see jump_target, looks after the line at the
+// target, going forward, or before it, going backward, as in less. A match
+// with Start -1 is before the matches in its line, see Search.next().
+func (self *View) SearchFrom(forward, repeated bool) (Match, error) {
 	w, top, err := self.parse_shown()
 	if err != nil {
 		return Match{}, err
@@ -250,6 +306,10 @@ func (self *View) SearchFrom(forward bool) (Match, error) {
 	}
 	if self.current_shown(w, top, bottom) {
 		return self.current, nil
+	}
+	if target := self.jump_target.row(int(self.height)); repeated && target > 0 {
+		line, _ := w.line_of_row(min(top+target, bottom-1))
+		return Match{Line: line + utils.IfElse(forward, 1, 0), Start: -1}, nil
 	}
 	if forward {
 		line, _ := w.line_of_row(top)
@@ -265,6 +325,14 @@ func (self *View) ScrollToLine(line int) error { return self.ScrollToRow(line, 0
 
 // Show the row of the line first, both counting from zero, when lines are wrapped
 func (self *View) ScrollToRow(line, row int) error {
+	if err := self.move_to_row(line, row); err != nil {
+		return err
+	}
+	return self.clamp()
+}
+
+// As ScrollToRow(), without keeping the last page full, see clamp()
+func (self *View) move_to_row(line, row int) error {
 	_, _, num_lines := self.src.State()
 	self.line, self.col = max(0, min(line, num_lines-1)), 0
 	if self.wrap && row > 0 {
@@ -273,7 +341,7 @@ func (self *View) ScrollToRow(line, row int) error {
 			return err
 		}
 	}
-	return self.clamp()
+	return nil
 }
 
 // The number of lines of the input so far

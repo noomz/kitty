@@ -49,6 +49,11 @@ type app struct {
 	// When the last draw was, and whether a draw was put off until later
 	last_draw          time.Time
 	draw_later_pending bool
+	// The spinner next to the name of the document in the status line while
+	// its input is still read, and whether a timer to animate it is
+	// waiting, see streaming.go
+	spinner         *tui.Spinner
+	spinner_pending bool
 	// The parts of a row and a column the wheel scrolled by, that are not
 	// scrolled yet, when the terminal does not support smooth scrolling
 	wheel_pending, wheel_pending_x float64
@@ -97,6 +102,17 @@ type app struct {
 	jump *pending_jump
 	// The last frame drawn
 	frame Frame
+	// The rows of the last frame, kept on the screen while the search, or
+	// the filter, of the text typed has nothing to show yet, see incremental.go
+	held *held_rows
+	// The scrollbar, see scrollbar.go
+	scrollbar scrollbar_state
+	// Read the options of kitty.conf for the scrollbar and hyperlinks, nil
+	// if they are not read again when the window is focused, see kitty_conf.go
+	read_kitty_options func() kitty_options
+	// The hyperlink the mouse is over and the pointer shape shown, see hover.go
+	hover   hover_state
+	pointer pointer_state
 	// The text selected
 	selection tui.MouseSelection
 	// The block of the selection, if it is a block, see select_block
@@ -152,12 +168,18 @@ type app struct {
 	// The key that shows the help, or closes it, with what it does, shown at
 	// the right of the status line, empty if none, see status_hint()
 	hint string
+	// The style of the segments of the status line, see status_style
+	status_style status_style
 	// The colors, for the colors of the terminal, shared with the pager
 	// showing the help, see colors.go
 	colors *pager_colors
 	// Whether the colors of the terminal are light, which it tells of, see
 	// on_color_scheme_change(), read by the goroutines highlighting text
 	light atomic.Bool
+	// Whether the colors of the terminal are known, as it replied to the
+	// queries sent at the start, so that text is highlighted in them, see
+	// highlight_input()
+	colors_known atomic.Bool
 }
 
 // The text shown, which is read by another goroutine, and the state of
@@ -208,13 +230,24 @@ func new_document(src *Source, name string, follow bool) *document {
 
 // A pager showing the input, which is read by another goroutine
 func new_app(lp *loop.Loop, conf *Config, src *Source, name string, follow bool) *app {
-	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow}
+	ans := &app{document: new_document(src, name, follow), lp: lp, conf: conf, term: loop_terminal{lp}, timers: lp, cursor_line: -1, follow_opt: follow, spinner: tui.NewSpinner("dots")}
 	ans.mouse = config.MouseShortcutTracker{Actions: conf.MouseShortcuts, Dispatch: ans.dispatch_mouse_action, Timers: lp}
+	ans.hover.x, ans.hover.y = -1, -1
 	// the colors of the terminal are taken to be dark until it tells
-	colors := colors_for(conf, false)
+	ans.scrollbar.colors = &terminal_colors{}
+	colors := ans.colors_for(false)
 	ans.colors = &colors
+	// the images of the scrollbar do not have the ids of those of the input shown
+	ans.scrollbar.in_use = func(ids ...uint32) bool { return ans.src.ImageIdsUsed(ids...) }
+	// the rows of the input are counted by a goroutine, which wakes up the
+	// loop when it is done, so that they are drawn, see rows.go
+	ans.view.rows_counted = func() { lp.WakeupMainThread() }
 	ans.view.SetSelection(ans.selection_bounds, ans.colors.selection_style)
 	ans.hint = status_hint(conf, "help", "help")
+	// it is checked when the config is loaded, see load_config()
+	ans.status_style, _ = status_style_for(conf)
+	// it is checked when the config is loaded, see load_config()
+	ans.view.jump_target, _ = parse_jump_target(conf.Jump_target)
 	return ans
 }
 
@@ -240,9 +273,23 @@ func key_label(key string) string {
 // Start reading the input of the document shown, see read_input()
 func (self *app) start_reading(f *os.File, opts input_options) {
 	d := self.document
+	if h := opts.highlight; h != nil && h.syntax == "" {
+		// the language of a pipe or other stream, which has no name to
+		// detect it from, is detected only if it is given
+		if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+			opts.highlight = nil
+		}
+	}
 	d.input_opts = opts
 	opts.stopped = func(offset int64) { d.input_offset.Store(offset) }
-	go func() { self.input_finished(d, read_input(f, d.src, opts, func() { self.on_input_changed(d) })) }()
+	go func() {
+		err := read_input(f, d.src, opts, func() { self.on_input_changed(d) })
+		self.input_finished(d, err)
+		if err == nil && opts.highlight != nil {
+			// the text is shown as it is until it is highlighted
+			self.highlight_input(d, *opts.highlight)
+		}
+	}()
 }
 
 // Show the line, counting from one, first, as soon as the input has the
@@ -332,9 +379,10 @@ func (self *app) input_finished(d *document, err error) {
 		d.input_error.Store(&err)
 	}
 	d.input_done.Store(true)
-	// the colors of the terminal could have changed while it was highlighted
-	self.rehighlight(d)
 	self.tell_of_input_change()
+	// the colors of the terminal could have changed while it was followed,
+	// see resume_reading()
+	self.rehighlight(d)
 }
 
 // Show the input for the new size of the window
@@ -353,6 +401,8 @@ func (self *app) resize(sz loop.ScreenSize) error {
 		self.rows_changed_selection()
 	}
 	self.set_size(sz)
+	// the rows on the screen are not those of the new size
+	self.held = nil
 	if err := self.view.SetSize(self.text_columns(), sz.HeightCells-min(sz.HeightCells, status_rows)); err != nil {
 		return err
 	}
@@ -399,9 +449,24 @@ func (self *app) start_in(mode, pattern string) error {
 	return self.draw()
 }
 
+// The terminal deleted the images of the screen of the pager, as it does when
+// it is shown again after the pager was suspended, and where the mouse is is
+// not known, so the scrollbars of the pager and of the help are drawn again
+func (self *app) scrollbars_lost() {
+	for _, a := range []*app{self, self.help} {
+		if a != nil {
+			a.scrollbar.reset()
+			a.scrollbar_pointer(0, false)
+			a.scrollbar.hovering, a.scrollbar.dragging = false, false
+			a.forget_hover()
+		}
+	}
+}
+
 // Called when the pager resumes after it was suspended, the terminal then
 // shows the screen it showed before the pager
 func (self *app) on_resume() error {
+	self.scrollbars_lost()
 	return self.on_resize(loop.ScreenSize{}, loop.ScreenSize{})
 }
 
@@ -414,6 +479,13 @@ func (self *app) on_escape_code(etype loop.EscapeCodeType, payload []byte) error
 	}
 	if etype != loop.OSC {
 		return nil
+	}
+	if handled, last := self.scrollbar.colors.on_reply(payload); handled {
+		// the colors derived from them are updated once they all are known
+		if !(last && self.update_colors()) && self.scrollbar.opts == nil {
+			return nil
+		}
+		return self.draw()
 	}
 	if r, ok := loop.ParseOpenURLResponse(payload); ok {
 		return self.on_open_url_response(r)
@@ -526,7 +598,7 @@ func (self *app) dispatch_action(name, args string) (err error) {
 			self.remember_position()
 			switch {
 			case has_count:
-				err = v.ScrollToLine(count - 1)
+				err = v.JumpToLine(count - 1)
 			case args == "start":
 				err = v.ScrollToStart()
 			default:
@@ -534,7 +606,7 @@ func (self *app) dispatch_action(name, args string) (err error) {
 			}
 		case "percent":
 			self.remember_position()
-			err = v.ScrollToLine(v.NumLines() * min(count, 100) / 100)
+			err = v.ScrollToPercent(count)
 		case "next-page":
 			err = scroll_by_count(v, count, v.ScrollPages, 1)
 		case "prev-page":
@@ -922,6 +994,10 @@ func (self *app) draw() (err error) {
 	if err = self.apply_start_line(); err != nil {
 		return err
 	}
+	if self.rows_held() {
+		self.draw_status_only()
+		return nil
+	}
 	var frame Frame
 	if self.start_line > -1 {
 		// the rows are not shown until the input has the line to show
@@ -935,11 +1011,13 @@ func (self *app) draw() (err error) {
 				return err
 			}
 		}
+		self.sync_hover()
 		if frame, err = self.render(); err != nil {
 			return err
 		}
 	}
 	self.frame = frame
+	self.frame_shown()
 	self.term.start_update()
 	defer self.term.end_update()
 	if self.clear_pending {
@@ -948,6 +1026,7 @@ func (self *app) draw() (err error) {
 		// clearing the screen can delete the images on it, and after a
 		// resize where the terminal has them is not known
 		self.images.forget_positions()
+		self.scrollbar.forget_positions()
 	}
 	sm := &self.smooth
 	if sm.defined && sm.offset != 0 && self.rows_changed(frame.Rows) {
@@ -957,11 +1036,14 @@ func (self *app) draw() (err error) {
 	}
 	self.paint(frame.Rows)
 	self.paint_hints()
-	self.paint_status(frame)
+	if err = self.paint_status(frame); err != nil {
+		return err
+	}
 	if sm.supported && !sm.defined {
 		self.define_region(false)
 	}
 	self.paint_images(frame)
+	self.paint_scrollbar(&frame)
 	// the cursor of cursor mode is that of the terminal
 	if self.visual != nil && self.prompt == nil {
 		self.term.show_cursor(self.gutter+self.visual.x, self.visual.y)
@@ -978,8 +1060,9 @@ func (self *app) draw() (err error) {
 }
 
 // Draw the status line, below the rows
-func (self *app) paint_status(frame Frame) {
+func (self *app) paint_status(frame Frame) error {
 	self.was_at_end = frame.AtEnd
 	self.last_draw = time.Now()
 	self.term.draw(0, len(self.painted), self.status_line(frame.Status))
+	return self.animate_spinner()
 }

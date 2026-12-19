@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,8 @@ func new_test_app(t *testing.T, src *Source, follow bool) *app {
 	a := new_app(lp, NewConfig(), src, "test", follow)
 	// as if the terminal replied to the queries sent at the start
 	a.terminal_replied = true
+	// the loop is not run, so it cannot have timers
+	a.timers = &idle_timers{}
 	return a
 }
 
@@ -175,6 +178,11 @@ type sim_terminal struct {
 	cursor *[2]int
 	// the title of the window, as last set
 	title string
+	// the queries of colors written, and the stack of pointer shapes
+	color_queries int
+	pointers      []loop.PointerShape
+	// called with the text drawn, with its escape codes, if not nil
+	on_draw func(x, y int, text string)
 }
 
 // An image placed on a sim_terminal, at a cell, with the keys of the command
@@ -183,6 +191,8 @@ type sim_image struct {
 	x, y      int
 	cmd       string
 	in_region bool
+	// for a placement relative to another, the ids of its parent, and x and y are the offsets from it
+	parent *[2]string
 }
 
 // The keys of a graphics command, and whether the text is one
@@ -211,7 +221,56 @@ func (self *sim_terminal) place(x, y int, g map[string]string) {
 	if self.images == nil {
 		self.images = map[[2]string]*sim_image{}
 	}
-	self.images[[2]string{g["i"], g["p"]}] = &sim_image{x: x, y: y, cmd: strings.Join(cmd, ","), in_region: self.defined}
+	self.images[[2]string{g["i"], g["p"]}] = &sim_image{x: x, y: y, cmd: strings.Join(cmd, ","), in_region: self.defined && y < len(self.rows)}
+}
+
+// Place an image relative to another, which has to be placed, as with the P and Q keys
+func (self *sim_terminal) place_relative(g map[string]string) {
+	parent := [2]string{g["P"], g["Q"]}
+	if _, ok := self.images[parent]; !ok || g["C"] != "1" {
+		self.t.Fatalf("a relative placement without its parent: %v", g)
+	}
+	if _, ok := self.transmitted[g["i"]]; !ok {
+		self.t.Fatalf("a placement of an image that is not transmitted: %v", g)
+	}
+	var cmd []string
+	for _, k := range []string{"X", "Y", "z"} {
+		cmd = append(cmd, k+"="+g[k])
+	}
+	h, _ := strconv.Atoi(g["H"])
+	v, _ := strconv.Atoi(g["V"])
+	self.images[[2]string{g["i"], g["p"]}] = &sim_image{x: h, y: v, cmd: strings.Join(cmd, ","), parent: &parent}
+}
+
+// Delete the placements of the image, and those relative to them
+func (self *sim_terminal) delete_placements(id string) {
+	for k := range self.images {
+		if k[0] == id {
+			delete(self.images, k)
+		}
+	}
+	for k := range self.images {
+		if _, _, placed := self.image_cell(k); !placed {
+			delete(self.images, k)
+		}
+	}
+}
+
+// The cell of the image, following the chain of its parents, false if it is
+// not placed, or a parent of it is not
+func (self *sim_terminal) image_cell(key [2]string) (x, y int, ok bool) {
+	for range 8 {
+		im, found := self.images[key]
+		if !found {
+			return 0, 0, false
+		}
+		x, y = x+im.x, y+im.y
+		if im.parent == nil {
+			return x, y, true
+		}
+		key = *im.parent
+	}
+	return 0, 0, false
 }
 
 func (self *sim_terminal) write(text string) {
@@ -223,20 +282,21 @@ func (self *sim_terminal) write(text string) {
 			self.title = strings.TrimSuffix(title, "\x1b\\")
 			continue
 		}
+		if slices.Contains([]string{"10", "11", "17", "19"}, strings.TrimSuffix(strings.TrimPrefix(code, "\x1b]"), ";?\x1b\\")) || strings.HasPrefix(code, "\x1b]4;") || strings.HasPrefix(code, "\x1b]21;") {
+			self.color_queries++
+			continue
+		}
 		g, ok := parse_graphics_command(code)
-		// a transmission, t is the default action, in one chunk, uncompressed
-		if ok && (g["a"] == "" || g["a"] == "t") && g["m"] == "" && g["o"] == "" {
+		// a transmission, t is the default action, in one chunk, uncompressed,
+		// or compressed with zlib
+		if ok && (g["a"] == "" || g["a"] == "t") && g["m"] == "" && (g["o"] == "" || g["o"] == "z") {
 			// the image with the id is replaced, with its placements
 			if self.transmitted == nil {
 				self.transmitted = map[string]string{}
 			}
 			self.transmitted[g["i"]] = code
 			self.transmissions++
-			for k := range self.images {
-				if k[0] == g["i"] {
-					delete(self.images, k)
-				}
-			}
+			self.delete_placements(g["i"])
 			continue
 		}
 		if ok && g["a"] == "r" {
@@ -250,10 +310,25 @@ func (self *sim_terminal) write(text string) {
 			}
 			continue
 		}
+		if ok && g["a"] == "p" && g["P"] != "" {
+			self.place_relative(g)
+			continue
+		}
+		if ok && g["a"] == "d" && g["d"] == "I" {
+			// the image and its placements, and those relative to them
+			delete(self.transmitted, g["i"])
+			self.delete_placements(g["i"])
+			continue
+		}
 		if !ok || g["a"] != "d" || g["d"] != "i" {
 			self.t.Fatalf("unexpected escape code written: %#v", code)
 		}
-		delete(self.images, [2]string{g["i"], g["p"]})
+		if g["p"] == "" {
+			// all the placements of the image, which is kept
+			self.delete_placements(g["i"])
+		} else {
+			delete(self.images, [2]string{g["i"], g["p"]})
+		}
 	}
 }
 
@@ -292,7 +367,16 @@ func new_sim_terminal(t *testing.T, columns, rows int) *sim_terminal {
 func (self *sim_terminal) show_cursor(x, y int) { self.cursor = &[2]int{x, y} }
 func (self *sim_terminal) hide_cursor()         { self.cursor = nil }
 func (self *sim_terminal) start_update()        {}
-func (self *sim_terminal) end_update()          {}
+func (self *sim_terminal) push_pointer_shape(shape loop.PointerShape) {
+	self.pointers = append(self.pointers, shape)
+}
+func (self *sim_terminal) pop_pointer_shape() {
+	if len(self.pointers) == 0 {
+		self.t.Fatal("a pointer shape that was not pushed is popped")
+	}
+	self.pointers = self.pointers[:len(self.pointers)-1]
+}
+func (self *sim_terminal) end_update() {}
 func (self *sim_terminal) remove_region() {
 	self.defined, self.offset, self.before, self.after = false, 0, nil, nil
 }
@@ -308,6 +392,9 @@ func (self *sim_terminal) clear_screen() {
 }
 
 func (self *sim_terminal) draw(x, y int, text string) {
+	if self.on_draw != nil {
+		self.on_draw(x, y, text)
+	}
 	if g, ok := parse_graphics_command(text); ok {
 		self.place(x, y, g)
 		return

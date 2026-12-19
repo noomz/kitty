@@ -125,13 +125,6 @@ Detailed list of changes
 1.0.0 [future]
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- The :doc:`pager kitten </kittens/pager>` replaces :program:`less` as the
-  default :opt:`scrollback_pager`, for showing the output of commands, searching
-  the scrollback and showing the :code:`--help` of kitty and the kittens, except
-  inside :program:`tmux`, where the help is printed. It shows the images in the
-  scrollback and re-wraps its lines when resized. Other pagers can use these
-  features with :code:`KITTY_PAGER_FEATURES`, see :ref:`scrollback_pager_features`
-
 - New rendering engine: kitty now renders with **Metal** on macOS and
   **Vulkan** on Linux and BSD, falling back to OpenGL and, on systems with no
   usable GPU such as virtual machines, to CPU rendering. Use the new
@@ -146,34 +139,31 @@ Detailed list of changes
   <performance>` has new benchmarks and can save results as JSON
 
 - Allow kitty windows to float over another window, the tab or the OS window,
-  with :code:`launch --type=float-window`, :code:`--type=float-tab` and
-  :code:`--type=float-os-window`. Floating windows can be moved and resized
-  with the mouse, the keyboard and :ref:`kitten @ set-float-spec
-  <at-set-float-spec>`, shown and hidden as scratch pads, cascaded so that they
-  do not hide each other, cycled through with :ac:`next_float` and
-  :ac:`previous_float`, and have their own borders and drop shadows, see
-  :ref:`floats`. Docked windows are now placed with :option:`launch
+  with :code:`launch --type=float-window|tab|os-window`.
+  Docked windows are now placed with :option:`launch
   --dock-spec`, the :code:`--dock-edge`, :code:`--dock-size` and
   :code:`--dock-skip-focus` options are deprecated
 
 - The confirmations and questions kitty asks, such as when closing a tab or OS
   window or when a program wants to read the clipboard, are now shown in
-  translucent popups floating over the window, sized to fit, rather than in
-  overlay windows that cover it. Floating windows created with
-  :code:`modal=yes` in :option:`launch --float-spec` are modal in the same
-  way. The :ac:`command_palette` is now shown in a popup floating over the tab
-  and the :ac:`kitten` action can show kittens in popups with
-  :code:`--float-spec`
+  translucent popups floating over the window, sized to fit.
 
 - Support for **bidirectional text** (Arabic, Hebrew, etc.), with correct
   shaping, cursor movement, IME and selection on right-to-left text, see
   :ref:`bidi_support`
 
+- The :doc:`pager kitten </kittens/pager>` replaces :program:`less` as the
+  default :opt:`scrollback_pager`, for showing the output of commands, searching
+  the scrollback and showing the :code:`--help` of kitty and the kittens.
+  It shows the images in the scrollback and re-wraps its lines when resized
+  and has a scrollbar, with search marks, incremental searching, hyperlinks and various
+  other advanced features.
+
 - A new :doc:`choose-app kitten </kittens/choose-app>` to choose the
   application used to open files and URLs from a grid of icons, with a
-  keyboard first interface. It remembers choices, can replace
-  :program:`xdg-open` and is used by the :doc:`desktop-ui kitten
-  </kittens/desktop-ui>` to implement the AppChooser portal for Flatpaks and
+  keyboard first interface. It can replace :program:`xdg-open`
+  and is used by the :doc:`desktop-ui kitten </kittens/desktop-ui>`
+  to implement the AppChooser portal for Flatpaks and
   other programs. The desktop-ui kitten also now provides the icon theme to
   programs, from the new ``icon_theme`` option or the KDE and GTK settings
 
@@ -321,6 +311,9 @@ Detailed list of changes
 - Fix hyperlinks being applied to the wrong text when viewing the scrollback
   in a pager or exporting it as ANSI text
 
+- icat kitten: Fix hanging forever when downloading an image from a server
+  that stops sending data
+
 - Clipboard: Fix writes being lost when permission is granted before all the
   data has been received, and prevent programs from spoofing the program name
   shown in the OSC 5522 permission dialog
@@ -404,6 +397,14 @@ Detailed list of changes
 - :option:`launch --keep-focus`: Fix kitty being raised and taking the focus
   from the application in use when a window, OS window or panel is launched
   while kitty does not have the focus (:iss:`11127`)
+
+- Text sizing protocol: Fix text at a fractional scale not filling its cells
+  exactly, leaving gaps or clipping the last character, depending on the font
+  and its size (:iss:`11129`)
+
+- Desktop notifications protocol: Allow specifying the icon of the application
+  sending the notification separately from the notification icon, with the new
+  ``N`` key and the :option:`kitty +kitten notify --app-icon` option (:iss:`11132`)
 
 
 0.51.1 [2026-11-23]

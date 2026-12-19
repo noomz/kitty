@@ -95,6 +95,9 @@ type scan_handler struct {
 	virtual []vt.PlacedImage
 	// The ids of the images placed that the terminal has, see TerminalImages()
 	in_terminal map[uint32]bool
+	// The ids of all the images placed, which the pager gives the terminal,
+	// see ImageIdsUsed()
+	used_ids map[uint32]bool
 	// see Source.SetTerminalImages()
 	terminal_images bool
 }
@@ -122,6 +125,7 @@ func (h *scan_handler) HandleGraphicsCommand(cmd *vt.GraphicsCommand, payload []
 		p = vt.PlacedImage{Cmd: *cmd}
 		h.in_terminal[cmd.Id] = true
 	}
+	h.used_ids[p.Cmd.Id] = true
 	if p.Cmd.Unicode_placement != 0 {
 		if len(h.virtual) < max_virtual_placements {
 			h.virtual = append(h.virtual, p)
@@ -246,7 +250,8 @@ func (self *Source) reset() {
 	self.chunks, self.size, self.plain = nil, 0, true
 	self.checkpoints = []checkpoint{{safe: true, clear_of_images: true}}
 	self.next_checkpoint, self.newlines_since_checkpoint = self.checkpoint_interval, 0
-	self.scanner = &scan_handler{reach: -1, store: vt.NewImages(), in_terminal: map[uint32]bool{}, terminal_images: self.terminal_images}
+	self.scanner = &scan_handler{
+		reach: -1, store: vt.NewImages(), in_terminal: map[uint32]bool{}, used_ids: map[uint32]bool{}, terminal_images: self.terminal_images}
 	self.scanner.parser = vt.NewParser(self.scanner)
 	self.generation++
 	self.lines_since = self.generation
@@ -266,10 +271,27 @@ func (self *Source) Clear() {
 func (self *Source) Restyle(data []byte) {
 	self.lock.Lock()
 	defer self.lock.Unlock()
+	self.restyle(data)
+}
+
+func (self *Source) restyle(data []byte) {
 	since := self.lines_since
 	self.reset()
 	self.lines_since = since
 	self.feed(data)
+}
+
+// Restyle(), only if the size of the data is still size, so that data read
+// after the data that was restyled, such as when following it, is not lost.
+// Returns whether it was restyled.
+func (self *Source) RestyleIfSize(size int64, data []byte) bool {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	if self.size != size {
+		return false
+	}
+	self.restyle(data)
+	return true
 }
 
 // Whether the lines of the input are those of the generation, with the same
@@ -395,6 +417,37 @@ func (self *Source) CheckpointForLine(generation uint64, line int) (idx int, cp 
 	return idx, self.checkpoints[idx], true
 }
 
+// The checkpoint with the index, ok is false if there is none, or the source
+// is no longer of the generation
+func (self *Source) CheckpointAt(generation uint64, idx int) (cp checkpoint, ok bool) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	if generation != self.generation || idx < 0 || idx >= len(self.checkpoints) {
+		return checkpoint{}, false
+	}
+	return self.checkpoints[idx], true
+}
+
+// The line of a checkpoint and whether it is safe, see checkpoint
+type checkpoint_line struct {
+	line int
+	safe bool
+}
+
+// Append the lines of the checkpoints from the index on to dest, none if the
+// source is no longer of the generation
+func (self *Source) CheckpointLines(generation uint64, from int, dest []checkpoint_line) []checkpoint_line {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	if generation != self.generation {
+		return dest
+	}
+	for _, cp := range self.checkpoints[min(from, len(self.checkpoints)):] {
+		dest = append(dest, checkpoint_line{cp.line, cp.safe})
+	}
+	return dest
+}
+
 // The image the nth graphics command placed, counting from 1, ok is false if
 // it placed none or the source is no longer of the generation
 func (self *Source) PlacedImage(generation uint64, n int) (ans vt.PlacedImage, ok bool) {
@@ -425,6 +478,19 @@ func (self *Source) TerminalImages() []uint32 {
 	self.lock.Lock()
 	defer self.lock.Unlock()
 	return slices.Sorted(maps.Keys(self.scanner.in_terminal))
+}
+
+// Whether any of the ids are those of images placed in the input, which the
+// pager gives the terminal with these ids, see images.go
+func (self *Source) ImageIdsUsed(ids ...uint32) bool {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	for _, id := range ids {
+		if self.scanner.used_ids[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // The virtual placements of images read, after the first skip of them
@@ -459,11 +525,64 @@ func (self *Source) DataAt(generation uint64, offset int64, limit int) []byte {
 func (self *Source) WriteTo(w io.Writer) (n int64, err error) {
 	self.lock.Lock()
 	defer self.lock.Unlock()
+	return self.write_to(w, self.size)
+}
+
+// Write the data up to the end, an offset, to w
+func (self *Source) write_to(w io.Writer, end int64) (n int64, err error) {
 	for _, c := range self.chunks {
-		m, err := w.Write(c)
+		if n >= end {
+			break
+		}
+		m, err := w.Write(c[:min(int64(len(c)), end-n)])
 		if n += int64(m); err != nil {
 			return n, err
 		}
 	}
 	return n, nil
+}
+
+// Write the data of the lines before the line, counting from 0, to w, all of
+// it if it has fewer lines
+func (self *Source) WriteLinesTo(w io.Writer, line int) (n int64, err error) {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	return self.write_to(w, self.offset_of_line(line))
+}
+
+// The offset of the start of the line, counting from 0, the size of the data
+// if it has fewer lines. The checkpoints are at the start of lines, where the
+// parser is in ground state, so the hard line breaks after the last one
+// before the line are counted by parsing from it with a new parser.
+func (self *Source) offset_of_line(line int) int64 {
+	if line <= 0 {
+		return 0
+	}
+	idx, found := slices.BinarySearchFunc(self.checkpoints, line, func(c checkpoint, line int) int { return c.line - line })
+	if found {
+		return self.checkpoints[idx].offset
+	}
+	cp := self.checkpoints[max(0, idx-1)]
+	breaks := line - cp.line
+	p := vt.NewParser(vt.NoopHandler{})
+	for offset := cp.offset; offset < self.size; {
+		c := self.chunks[offset/chunk_size]
+		data := c[offset%chunk_size:]
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			p.Parse(data)
+			offset += int64(len(data))
+			continue
+		}
+		p.Parse(data[:idx])
+		is_break := is_hard_line_break(p)
+		p.Parse(data[idx : idx+1])
+		offset += int64(idx + 1)
+		if is_break {
+			if breaks--; breaks == 0 {
+				return offset
+			}
+		}
+	}
+	return self.size
 }

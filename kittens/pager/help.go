@@ -26,7 +26,7 @@ var cursor_mode_keys = [][2]string{
 	{"; ,", "Repeat the last of those moves, or in the other direction"},
 	{"* #", "Search for the word of the cursor, forward or backward"},
 	{"{ }", "Move to the empty line before or after the paragraph"},
-	{"%", "Move to the bracket that matches the next one in the line, or to the percentage of the lines typed before"},
+	{"%", "Move to the bracket that matches the next one in the line, or to the percentage of the text typed before"},
 	{"gg G", "Move to the first line, or the last, or the line of the count typed before"},
 	{"H M L", "Move to the top, middle or bottom row of the window"},
 	{"ctrl+e ctrl+y", "Scroll a line, keeping the cursor on its text"},
@@ -174,8 +174,16 @@ func (self *app) show_help() error {
 	h.view.SetSelection(h.selection_bounds, h.colors.selection_style)
 	h.term, h.timers, h.open_link_with = self.term, self.timers, self.open_link_with
 	h.smooth.supported, h.smooth.horizontal_supported = self.smooth.supported, self.smooth.horizontal_supported
+	h.scrollbar.opts, h.scrollbar.colors = self.scrollbar.opts, self.scrollbar.colors
+	h.hover.opts = self.hover.opts
+	// the images of the pager stay on the terminal, but not their placements
+	h.scrollbar.in_use = func(ids ...uint32) bool { return self.src.ImageIdsUsed(ids...) }
 	h.on_quit = func() error {
 		self.help = nil
+		// the scrollbar of the pager can have the same ids
+		h.scrollbar.hide(h.term, true)
+		h.scrollbar_pointer(0, false)
+		h.forget_hover()
 		h.clear_search()
 		// the help replaced the smooth scroll region, as it has the same id
 		self.smooth.defined = false
@@ -185,6 +193,10 @@ func (self *app) show_help() error {
 	}
 	// the images of the pager are not shown over the help
 	self.images.update(nil, self.term, self.src)
+	self.scrollbar.hide(self.term, true)
+	self.scrollbar_pointer(0, false)
+	self.scrollbar.hovering, self.scrollbar.dragging = false, false
+	self.forget_hover()
 	self.help = h
 	return h.resize(loop.ScreenSize{
 		WidthCells: self.columns, HeightCells: uint(len(self.painted) + status_rows),
