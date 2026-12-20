@@ -89,6 +89,9 @@ type Screen struct {
 	url_ranges selections_state
 	// The configured colors and the colors changed by the program, see ColorProfile
 	ColorProfile ColorProfile
+	// The kitty specific colors programs can query with OSC 21, by their keys,
+	// set by the host. Those it does not set are reported as unknown fields.
+	KittyColors map[string]KittyColor
 	// The characters, other than letters and digits, that are part of words when selecting by word
 	SelectByWordCharacters, SelectByWordCharactersForward string
 	// The kitty options default_pointer_shape and pointer_shape_when_grabbed,
@@ -193,7 +196,7 @@ func (self *Screen) reset_state(is_hard_reset bool) {
 		self.Hyperlinks.Clear()
 		self.glyph_registry().clear_all()
 	}
-	self.Modes = ScreenModes{DECAWM: true, DECTCEM: true, DECARM: true}
+	self.Modes = default_screen_modes()
 	self.saved_modes = self.Modes
 	self.main_bidi_stash, self.bidi_rtl, self.saved_bidi_rtl = bidi_stash{}, false, false
 	self.active_hyperlink_id = 0

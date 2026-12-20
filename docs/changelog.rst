@@ -157,7 +157,9 @@ Detailed list of changes
   the scrollback and showing the :code:`--help` of kitty and the kittens.
   It shows the images in the scrollback and re-wraps its lines when resized
   and has a scrollbar, with search marks, incremental searching, hyperlinks and various
-  other advanced features.
+  other advanced features. The scrollback it shows is live, it follows the output of the
+  window, including the changes to its screen, while it is open, as does the output
+  of a command that is running, until it finishes.
 
 - A new :doc:`choose-app kitten </kittens/choose-app>` to choose the
   application used to open files and URLs from a grid of icons, with a
@@ -405,6 +407,15 @@ Detailed list of changes
 - Desktop notifications protocol: Allow specifying the icon of the application
   sending the notification separately from the notification icon, with the new
   ``N`` key and the :option:`kitty +kitten notify --app-icon` option (:iss:`11132`)
+
+- Line editing in kittens: Fix command history from other running instances,
+  such as other :code:`kitten @` shells, being lost when saving history
+  (:pull:`11142`)
+
+- Linux: Allow programs running in the terminal to disable the input method
+  (IME) with the private mode ``737769`` from the foot terminal or its alias
+  ``8441`` from RLogin, for example, to disable the IME in the normal mode of
+  vim. On macOS the mode is reported but has no effect yet (:iss:`10142`)
 
 
 0.51.1 [2026-11-23]

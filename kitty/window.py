@@ -112,6 +112,7 @@ from .options.utils import mouse_wheel_buttons
 from .program_status import ProgramStatus
 from .progress import Progress
 from .rgb import color_from_int, to_color
+from .scrollback_pager import LIVE_TAIL_START, close_live_feeds_of, wake_live_feeds
 from .terminfo import get_capabilities
 from .types import CloseEvent, MouseEvent, NeighborsMap, OverlayType, WindowGeometry, ac, run_once
 from .typing_compat import BossType, ChildType, EdgeLiteral, TabType, TypedDict
@@ -548,9 +549,13 @@ def as_text(
     alternate_screen: bool = False,
     add_cursor: bool = False,
     add_placements: bool = False,
+    screen_rows: int = -1,
 ) -> str:
     # add_placements: the ANSI text of the main screen and its history places its images, for the scrollback pager, see
     # Screen.copy_images_for_pager()
+    # screen_rows: the number of rows of the screen in the text, after its history, all of them when negative. The text
+    # then ends where the text of the next row, added to the history later, is to be appended, see LiveHistoryFeed.
+    # Requires add_wrap_markers.
     lines: list[str] = []
     add_history = add_history and not (screen.is_using_alternate_linebuf() ^ alternate_screen)
     add_placements = add_placements and as_ansi and add_history
@@ -560,6 +565,8 @@ def as_text(
         f = screen.as_text_non_visual if add_history else screen.as_text
     # The history is put before the screen, see below, which continues its last bidi paragraph
     f(lines.append, as_ansi, add_wrap_markers, add_history, False, add_placements)
+    if screen_rows > -1:
+        lines = [rows_of_text(''.join(lines), 0, screen_rows, as_ansi)]
     ctext = ''
     if add_cursor:
         ctext += '\x1b[?25' + ('h' if screen.cursor_visible else 'l')
@@ -590,6 +597,48 @@ def as_text(
     if ctext:
         ans += ctext
     return ans
+
+
+def rows_of_text(text: str, start: int, end: int, as_ansi: bool) -> str:
+    # The rows from start up to end of text with wrap markers, as written by
+    # Screen.as_text(), each row ends with \r and the \n that ends a row not
+    # continued is written before the next row. The rows before start were
+    # written, with the \n that ends them, as the live readers of the history
+    # write them, see HistoryLiveReader, and the \n is added after the last row,
+    # as the lines written after it start a new line then.
+    rows = text.split('\r')
+    if start <= 0 and end >= len(rows) - 1:
+        return text
+    start, end = max(0, start), min(end, len(rows) - 1)
+    if end <= start:
+        return ''
+    first = rows[start].removeprefix('\n') if start else rows[start]
+    ans = '\r'.join([first] + rows[start + 1 : end]) + '\r'
+    if end < len(rows) - 1 and rows[end].startswith('\n'):
+        ans += '\n'
+    if as_ansi:
+        # a hyperlink left open by the rows is closed, as it is at the end of the text of all the rows
+        ans += '\x1b]8;;\x1b\\'
+    return ans
+
+
+def live_tail_text(screen: Screen, rows_given: int, add_placements: bool) -> str | None:
+    # The tail of the text of a live scrollback pager, the rows of the main
+    # screen up to the last that is not blank or that of the cursor, after the
+    # first rows_given, which it was given as lines of the history, see
+    # LiveHistoryFeed. None when the alternate screen is used, the tail is then
+    # what it was.
+    if screen.is_using_alternate_linebuf():
+        return None
+    end = screen.cursor.y + 1
+    for y in range(screen.lines - 1, end - 1, -1):
+        if str(screen.line(y)).strip():
+            end = y + 1
+            break
+    lines: list[str] = []
+    # it continues the history, as in as_text()
+    screen.as_text_non_visual(lines.append, True, True, True, False, add_placements)
+    return rows_of_text(''.join(lines), rows_given, end, True)
 
 
 @run_once
@@ -632,11 +681,21 @@ def text_sanitizer(as_ansi: bool, add_wrap_markers: bool) -> Callable[[str], str
 
 
 def cmd_output(
-    screen: Screen, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False, add_placements: bool = False
+    screen: Screen,
+    which: CommandOutput = CommandOutput.last_run,
+    as_ansi: bool = False,
+    add_wrap_markers: bool = False,
+    add_placements: bool = False,
+    without_rows: int = 0,
 ) -> str:
     # add_placements: the ANSI text places the images of the output, for the scrollback pager, see as_text()
+    # without_rows: the number of the last rows of the output left out of the text, which then ends where the text
+    # of the next row is to be appended, see rows_of_text(). Requires add_wrap_markers.
     lines: list[str] = []
     search_in_pager_hist = screen.cmd_output(which, lines.append, as_ansi, add_wrap_markers, False, False, add_placements)
+    if without_rows > 0:
+        text = ''.join(lines)
+        lines = [rows_of_text(text, 0, text.count('\r') - without_rows, as_ansi)]
     if search_in_pager_hist:
         pht = pagerhist(screen, as_ansi, add_wrap_markers, True)
         if pht:
@@ -706,9 +765,11 @@ def transparent_background_color_control(cp: ColorProfile, responses: list[tuple
     return False
 
 
-# The kitty specific keys of OSC 21, see docs/color-stack.rst
+# The kitty specific keys of OSC 21, see docs/color-stack.rst. The Go code
+# uses kitty_queryable_color_keys, see gen/go_code.py
 kitty_tab_bar_colors = ('active_tab_foreground', 'active_tab_background', 'inactive_tab_foreground', 'inactive_tab_background')
-kitty_queryable_colors = frozenset(('url_color', 'scrollbar_handle_color', 'scrollbar_track_color') + kitty_tab_bar_colors)
+kitty_queryable_color_keys = ('url_color', 'scrollbar_handle_color', 'scrollbar_track_color') + kitty_tab_bar_colors
+kitty_queryable_colors = frozenset(kitty_queryable_color_keys)
 # The colors of the tab bar of the OS window of a window, as it draws them
 TabBarColors = Callable[[], dict[str, Color]]
 
@@ -1443,6 +1504,8 @@ class Window:
         if self.needs_layout or new_geometry.xnum != self.screen.columns or render_ynum != self.screen.lines:
             self.screen.resize(max(0, render_ynum), max(0, new_geometry.xnum))
             self.needs_layout = False
+            # the rows of the screen given to a live scrollback pager changed
+            wake_live_feeds(self.id)
             call_watchers(weakref.ref(self), 'on_resize', {'old_geometry': self.geometry, 'new_geometry': new_geometry})
         current_pty_size = (self.screen.lines, self.screen.columns, max(0, new_geometry.right - new_geometry.left), max(0, render_bottom - render_top))
         update_ime_position = False
@@ -2187,6 +2250,10 @@ class Window:
     def has_activity_since_last_focus(self) -> bool:
         return self.screen.has_activity_since_last_focus()
 
+    def on_live_history_input(self) -> None:
+        # The screen got input, a live scrollback pager is to be updated, see LiveHistoryFeed
+        wake_live_feeds(self.id)
+
     def on_activity_since_last_focus(self) -> bool:
         if get_options().tab_activity_symbol and (monotonic() - self.last_resized_at) > 0.5:
             # Ignore activity soon after a resize as the child program is probably redrawing the screen
@@ -2727,6 +2794,7 @@ class Window:
         self.call_watchers(self.watchers.on_close, dict(close_event))
         self.destroyed = True
         abort_active_streams_from(window_id=self.id)
+        close_live_feeds_of(self.id)
         if self.clear_progress_timer:
             remove_timer(self.clear_progress_timer)
             self.clear_progress_timer = 0
@@ -2750,13 +2818,19 @@ class Window:
         alternate_screen: bool = False,
         add_cursor: bool = False,
         add_placements: bool = False,
+        screen_rows: int = -1,
     ) -> str:
-        return as_text(self.screen, as_ansi, add_history, add_wrap_markers, alternate_screen, add_cursor, add_placements)
+        return as_text(self.screen, as_ansi, add_history, add_wrap_markers, alternate_screen, add_cursor, add_placements, screen_rows)
 
     def cmd_output(
-        self, which: CommandOutput = CommandOutput.last_run, as_ansi: bool = False, add_wrap_markers: bool = False, add_placements: bool = False
+        self,
+        which: CommandOutput = CommandOutput.last_run,
+        as_ansi: bool = False,
+        add_wrap_markers: bool = False,
+        add_placements: bool = False,
+        without_rows: int = 0,
     ) -> str:
-        return cmd_output(self.screen, which, as_ansi, add_wrap_markers, add_placements)
+        return cmd_output(self.screen, which, as_ansi, add_wrap_markers, add_placements, without_rows)
 
     def get_cwd_of_child(self, oldest: bool = False) -> str | None:
         return self.child.get_foreground_cwd(oldest) or self.child.current_cwd
@@ -3168,9 +3242,30 @@ class Window:
         # the images of the main screen are in its text only, see as_text()
         with_images = not self.screen.is_using_alternate_linebuf() and 'images' in pager.features
         with_wrap_markers = 'wrap-markers' in pager.features
-        text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images)
+        # A live pager gets the lines added to the history while it runs, see
+        # LiveHistoryFeed. The rows of the screen, which can still change,
+        # are the tail of its text, which is replaced, with live-tail, or are
+        # left out, from the row of the cursor on, until they are added to
+        # the history, with live
+        live = with_wrap_markers and not self.screen.is_using_alternate_linebuf()
+        tail = live_tail_text(self.screen, 0, with_images) if live and 'live-tail' in pager.features else None
+        live = live and (tail is not None or 'live' in pager.features)
+        screen_rows = -1
+        if tail is not None:
+            text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images, screen_rows=0)
+            text += LIVE_TAIL_START.decode() + tail
+            screen_rows = tail.count('\r')
+        else:
+            screen_rows = self.screen.cursor.y if live else -1
+            text = self.as_text(as_ansi=True, add_history=True, add_wrap_markers=True, add_placements=with_images, screen_rows=screen_rows)
         data = self.pipe_data(text, has_wrap_markers=True, keep_wrap_markers=with_wrap_markers)
-        cursor_on_screen = self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
+        if live:
+            # the row at the top of the window, as if the text had all the rows of the screen, or its last row, so that
+            # the pager does not wait for the rows of the screen to be added to the history to show it
+            num_rows = text.count('\r')
+            data['input_line_number'] = min(data['input_line_number'] + self.screen.lines - screen_rows, num_rows)
+        # the cursor is in the text of a live pager only in its tail
+        cursor_on_screen = (not live or tail is not None) and self.screen.scrolled_by < self.screen.lines - self.screen.cursor.y
         kitten_args: list[str] = []
         if search_for is not None and pager.kitten_args_at:
             # the searches of the pager kitten are of a line, see --pattern
@@ -3185,6 +3280,8 @@ class Window:
             with_wrap_markers=with_wrap_markers,
             pager=pager,
             kitten_args=kitten_args,
+            live_skip=-1 if tail is not None or not live else screen_rows,
+            live_tail=tail,
         )
         if w is not None and search_for is not None and not pager.kitten_args_at:
             # other pagers are assumed to search with the / key, as less does
@@ -3223,11 +3320,37 @@ class Window:
         pager = boss.scrollback_pager()
         with_images = as_ansi and not self.screen.is_using_alternate_linebuf() and 'images' in pager.features
         with_wrap_markers = add_wrap_markers and 'wrap-markers' in pager.features
-        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers, add_placements=with_images)
+        # The output of the command that is running is live, as the scrollback
+        # is, see show_scrollback_in_pager(), until the command finishes. Its
+        # rows on the screen are the tail of the text.
+        tail: str | None = None
+        screen_start = without_rows = 0
+        if as_ansi and with_wrap_markers and 'live-tail' in pager.features and self.screen.command_running and self.screen.cmd_output_is_latest(which):
+            if (r := self.screen.cmd_output_range(which)) is not None:
+                start, num_rows = r
+                screen_start = max(0, start)
+                without_rows = max(0, start + num_rows - screen_start)
+                tail = live_tail_text(self.screen, screen_start, with_images)
+        if tail is None:
+            without_rows = 0
+        text = self.cmd_output(which, as_ansi=as_ansi, add_wrap_markers=add_wrap_markers, add_placements=with_images, without_rows=without_rows)
+        if tail is not None:
+            text += LIVE_TAIL_START.decode() + tail
         if not with_wrap_markers:
             text = text.replace('\r\n', '\n').replace('\r', '\n')
         title = self.cmd_output_title(which)
-        boss.display_scrollback(self, text, title=title, report_cursor=False, with_images=with_images, with_wrap_markers=with_wrap_markers, pager=pager)
+        boss.display_scrollback(
+            self,
+            text,
+            title=title,
+            report_cursor=False,
+            with_images=with_images,
+            with_wrap_markers=with_wrap_markers,
+            pager=pager,
+            live_skip=screen_start if tail is not None else -1,
+            live_tail=tail,
+            live_until_cmd_finished=tail is not None,
+        )
 
     @ac(
         'sc',

@@ -4,6 +4,7 @@
 import os
 import re
 import tempfile
+import time
 
 from kitty.fast_data_types import (
     SCROLL_LINE,
@@ -965,6 +966,291 @@ class TestScreen(BaseTest):
                 parse_bytes(replay, output.replace('\n', '\r\n').encode())
                 self.ae([str(replay.line(y)) for y in range(3, 7)], ['dddd', 'eeee', 'p', 'q'])
                 self.ae([replay.line(y).hyperlink_ids()[0] for y in range(3, 7)], [1, 1, 0, 0])
+
+    def test_live_history(self):
+        # The lines added to the history are given to its live readers, see HistoryLiveReader
+
+        def read(r: int) -> bytes:
+            ans = s.live_history_read(r)
+            self.assertIsNotNone(ans)
+            return ans[0]
+
+        def rows(data: bytes) -> list[str]:
+            return data.decode().replace('\x1b[m', '').replace('\r\n', '\n|').replace('\r', '\r|').split('|')[:-1]
+
+        s = self.create_screen(cols=3, lines=2, scrollback=2)
+        r = s.live_history_subscribe()
+        self.ae(read(r), b'')
+        parse_bytes(s, b'a\r\nb\r\nc\r\nd')
+        self.ae(rows(read(r)), ['a\n', 'b\n'])
+        self.ae(read(r), b'')
+        # lines removed from the full history before they are read, rows that
+        # are continued end with \r only
+        parse_bytes(s, b'\r\ne\r\nf\r\nghijk\r\nl')
+        self.ae(rows(read(r)), ['c\n', 'd\n', 'e\n', 'f\n', 'ghi\r'])
+        # readers are independent, the skipped lines are not given
+        r2 = s.live_history_subscribe(1)
+        parse_bytes(s, b'\r\nm\r\nn')
+        self.ae(rows(read(r)), ['jk\n', 'l\n'])
+        self.ae(rows(read(r2)), ['l\n'])
+        s.live_history_unsubscribe(r2)
+        self.assertIsNone(s.live_history_read(r2))
+        # clearing the history gives its lines first, the screen, erased too,
+        # then has a blank line
+        parse_bytes(s, b'\r\no\x1b[3J\r\np')
+        self.ae(rows(read(r)), ['m\n', '\n'])
+        s.live_history_unsubscribe(r)
+        self.assertIsNone(s.live_history_read(r))
+
+        # Resizing: the lines of the history are not given again, those the
+        # screen pushes into it are
+        s = self.create_screen(cols=4, lines=2, scrollback=10)
+        parse_bytes(s, b'a1\r\na2\r\na3\r\nbbbb')
+        r = s.live_history_subscribe()
+        self.ae(rows(read(r)), [])
+        parse_bytes(s, b'\r\nc')
+        self.ae(rows(read(r)), ['a3\n'])
+        s.resize(2, 2)
+        self.ae(rows(read(r)), ['bb\r'])
+        # the rest of the line, joined with the part given before, is given
+        s.resize(2, 4)
+        self.ae(rows(read(r)), ['bb\n'])
+        parse_bytes(s, b'\r\nd\r\ne')
+        self.ae(rows(read(r)), ['c\n'])
+        # the lines a reader skips, of the screen, stay skipped
+        r2 = s.live_history_subscribe(2)
+        s.resize(2, 1)
+        parse_bytes(s, b'\r\nf')
+        self.ae(rows(read(r)), ['d\n'])
+        self.ae(rows(read(r2)), [])
+        parse_bytes(s, b'\r\ng\r\nh')
+        self.ae(rows(read(r)), ['e\n', 'f\n'])
+        self.ae(rows(read(r2)), ['f\n'])
+
+        # The text of a live scrollback pager, the history with the rows of the
+        # screen up to the cursor, followed by the lines added after them, is
+        # the history
+        from kitty.window import as_text
+
+        def text(screen_rows: int) -> str:
+            return as_text(s, as_ansi=True, add_history=True, add_wrap_markers=True, screen_rows=screen_rows)
+
+        def plain(x: str) -> str:
+            return x.replace('\x1b[m', '').replace('\x1b]8;;\x1b\\', '')
+
+        s = self.create_screen(cols=3, lines=5, scrollback=20)
+        parse_bytes(s, b'a\r\nbcdef\x1b]8;;http://x\x1b\\gh\r\n\r\n\x1b[Ai\x1b[2Bj')
+        self.ae(s.cursor.y, 4)
+        snapshot = text(3)
+        r = s.live_history_subscribe(3)
+        parse_bytes(s, b'k\x1b]8;;\x1b\\\r\nl\r\nmnopq\r\n\r\n\r\n\r\n\r\n')
+        self.ae(plain(snapshot + read(r).decode()), plain(text(0)))
+        # the rows after those of the snapshot, written before the reader was added, are given
+        self.assertNotIn('jk', plain(snapshot))
+        self.assertIn('jk', plain(text(0)))
+
+        # Lines taken back from the history onto the screen are given once
+        s = self.create_screen(cols=3, lines=2, scrollback=10, options={'scrollback_fill_enlarged_window': True})
+        r = s.live_history_subscribe()
+        parse_bytes(s, b'a\r\nb\r\nc\r\nd')
+        self.ae(rows(read(r)), ['a\n', 'b\n'])
+        s.resize(4, 3)
+        self.ae(str(s.line(0)), 'a')
+        parse_bytes(s, b'\r\ne\r\nf\r\ng')
+        self.ae(rows(read(r)), ['c\n'])
+
+    def test_live_tail(self):
+        # The updates of a live scrollback pager with the rows of the screen
+        # as the tail of its input, see LiveHistoryFeed
+        from kitty.scrollback_pager import LIVE_TAIL_DROP, LIVE_TAIL_START, live_update
+        from kitty.window import live_tail_text
+
+        def plain(x: str | bytes) -> str:
+            if isinstance(x, bytes):
+                x = x.decode()
+            x = x.replace(LIVE_TAIL_DROP.decode(), '<drop>').replace(LIVE_TAIL_START.decode(), '<start>')
+            return re.sub(r'\x1b\]8;;[^\x1b]*\x1b\\', '', x.replace('\x1b[m', ''))
+
+        def update(expected: str) -> None:
+            nonlocal tail
+            ans = live_update(s, r, tail, False)
+            self.assertIsNotNone(ans)
+            data, tail = ans
+            self.ae(plain(data), expected)
+
+        s = self.create_screen(cols=4, lines=3, scrollback=10, options={'scrollback_fill_enlarged_window': True})
+        parse_bytes(s, b'a\r\nb')
+        # the rows up to the cursor, as the rows after it are blank
+        tail = live_tail_text(s, 0, False)
+        self.ae(plain(tail), 'a\r\nb\r\n')
+        r = s.live_history_subscribe()
+        update('')
+        parse_bytes(s, b'c')
+        update('<drop><start>a\r\nbc\r\n')
+        parse_bytes(s, b'\r\nd\r\nefghi')
+        update('<drop>a\r\nbc\r\n<start>d\r\nefgh\ri\r')
+        update('')
+        parse_bytes(s, b'\x1b]8;;http://x\x1b\\j\r\nk\x1b]8;;\x1b\\\r\nl\r\nm')
+        update('<drop>d\r\nefgh\rij\r\n<start>k\r\nl\r\nm\r')
+        # the tail is kept while the alternate screen is used
+        parse_bytes(s, b'\x1b[?1049hX')
+        update('')
+        parse_bytes(s, b'\x1b[?1049l')
+        update('')
+        # the rows taken back from the history, which it was given, are not in the tail
+        s.resize(5, 4)
+        self.ae(str(s.line(1)), 'ij')
+        update('<drop><start>k\r\nl\r\nm\r')
+        s.live_history_unsubscribe(r)
+        self.assertIsNone(live_update(s, r, tail, False))
+        # a hyperlink open at the end of the lines, continued by the tail, is closed before the tail
+        s = self.create_screen(cols=4, lines=2, scrollback=10)
+        r = s.live_history_subscribe()
+        parse_bytes(s, b'\x1b]8;;http://x\x1b\\abcdef\x1b]8;;\x1b\\\r\ng')
+        ans = live_update(s, r, '', False)
+        self.assertIsNotNone(ans)
+        self.assertIn(b'abcd\r\x1b]8;;\x1b\\' + LIVE_TAIL_START, ans[0])
+
+    def test_live_cmd_output(self):
+        # The output of the command that is running shown live, until it
+        # finishes, see Window.show_cmd_output()
+        from kitty.scrollback_pager import LIVE_TAIL_DROP, LIVE_TAIL_START, live_update
+        from kitty.window import cmd_output, live_tail_text
+
+        def plain(x: str | bytes) -> str:
+            if isinstance(x, bytes):
+                x = x.decode()
+            x = x.replace(LIVE_TAIL_DROP.decode(), '<drop>').replace(LIVE_TAIL_START.decode(), '<start>')
+            return re.sub(r'\x1b\](?:8;;|133;)[^\x1b]*\x1b\\', '', x.replace('\x1b[m', ''))
+
+        def initial(s):
+            start, num_rows = s.cmd_output_range(0)
+            screen_start = max(0, start)
+            without_rows = start + num_rows - screen_start
+            text = cmd_output(s, 0, True, True, False, without_rows)
+            tail = live_tail_text(s, screen_start, False)
+            # the text and the tail are all of the output, the tail ends its
+            # last row that is not continued with a newline, as a row follows
+            self.ae(plain(text + tail).rstrip('\n'), plain(cmd_output(s, 0, True, True)).rstrip('\n'))
+            return screen_start, text, tail
+
+        s = self.create_screen(cols=5, lines=4, scrollback=20)
+        parse_bytes(s, b'\x1b]133;A\x07$ x\r\n\x1b]133;C\x07o1\r\no2\r\no3\r\no4\r\no5')
+        self.assertTrue(s.command_running)
+        self.ae(s.cmd_output_range(0), (-1, 5))
+        screen_start, text, tail = initial(s)
+        self.ae((screen_start, plain(text), plain(tail)), (0, 'o1\r\n', 'o2\r\no3\r\no4\r\no5\r'))
+        r = s.live_history_subscribe(screen_start)
+        parse_bytes(s, b'\r\no6\r\n')
+        data, tail = live_update(s, r, tail, False)
+        self.ae(plain(data), '<drop>o2\r\no3\r\n<start>o4\r\no5\r\no6\r\n\r')
+        # the output ends at the prompt after it, which is left out
+        parse_bytes(s, b'\x1b]133;D\x07\x1b]133;A\x07$ \r\n')
+        self.assertFalse(s.command_running)
+        data, tail = live_update(s, r, tail, False, True)
+        self.ae(plain(data), '<drop>o4\r\no5\r\no6\r\n')
+        self.assertIsNone(tail)
+
+        # output that starts on the screen, the rows above it are left out
+        s = self.create_screen(cols=5, lines=4, scrollback=20)
+        parse_bytes(s, b'\x1b]133;A\x07$ x\r\n\x1b]133;C\x07o1')
+        self.ae(s.cmd_output_range(0), (1, 1))
+        screen_start, text, tail = initial(s)
+        self.ae((screen_start, plain(text), plain(tail)), (1, '', 'o1\r\n'))
+        r = s.live_history_subscribe(screen_start)
+        parse_bytes(s, b'\r\no2\r\no3\r\no4\r\no5')
+        data, tail = live_update(s, r, tail, False)
+        self.ae(plain(data), '<drop>o1\r\n<start>o2\r\no3\r\no4\r\no5\r')
+        # a command that finished, followed by the prompt and the output of
+        # another, all scrolled into the history
+        parse_bytes(s, b'\r\n\x1b]133;A\x07$ y\r\n\x1b]133;C\x07p1\r\np2\r\np3\r\np4')
+        self.assertTrue(s.command_running)
+        data, tail = live_update(s, r, tail, False, True)
+        self.ae(plain(data), '<drop>o2\r\no3\r\no4\r\no5\r\n')
+
+    def test_live_history_skip_rewrapped(self):
+        # The rows of the screen a live reader skips, such as the prompt above
+        # the output of a command, see Window.show_cmd_output(), stay skipped
+        # when they are rewrapped into more or fewer rows
+        def lines(data: bytes) -> list[str]:
+            text = re.sub(r'\x1b\[[0-9;]*m', '', data.decode())
+            return [x for x in text.replace('\r', '').split('\n') if x]
+
+        for cols, new_cols, skip, new_skip in ((10, 5, 2, 4), (5, 10, 2, 1)):
+            s = self.create_screen(cols=cols, lines=6, scrollback=20)
+            parse_bytes(s, b'0123456789')
+            if cols == 10:
+                parse_bytes(s, b'abcdefghij')
+            parse_bytes(s, b'\r\nout1\r\nout2')
+            r = s.live_history_subscribe(skip)
+            s.resize(6, new_cols)
+            self.ae(s.live_history_read(r), (b'', new_skip))
+            parse_bytes(s, b'\r\n' * 6)
+            data, given = s.live_history_read(r)
+            self.ae((lines(data), given), (['out1', 'out2'], 0), f'{cols} -> {new_cols}')
+
+    def test_live_history_wakeups(self):
+        # The live readers are told of the input once per read, see LiveHistoryFeed
+        s = self.create_screen()
+        cb = s.callbacks
+        s.wake_live_readers()
+        self.ae(cb.num_of_live_history_wakeups, 0)
+        r1, r2 = s.live_history_subscribe(), s.live_history_subscribe()
+        s.wake_live_readers()
+        s.wake_live_readers()
+        self.ae(cb.num_of_live_history_wakeups, 1)
+        s.live_history_read(r1)
+        s.wake_live_readers()
+        s.wake_live_readers()
+        self.ae(cb.num_of_live_history_wakeups, 2)
+        s.live_history_unsubscribe(r1)
+        s.live_history_unsubscribe(r2)
+        s.wake_live_readers()
+        self.ae(cb.num_of_live_history_wakeups, 2)
+
+    def test_stdin_stream(self):
+        import os
+        from unittest.mock import patch
+
+        from kitty.scrollback_pager import StdinStream
+
+        r, w = os.pipe()
+        st = StdinStream(b'abc', max_pending=16)
+        self.assertTrue(st.write(b'def'))
+        st.start(w)
+        self.assertTrue(st.write(b'ghi'))
+        st.close()
+        self.assertFalse(st.write(b'j'))
+        with open(r, 'rb') as f:
+            self.ae(f.read(), b'abcdefghi')
+        # writing stops when the reader is gone
+        r, w = os.pipe()
+        os.close(r)
+        st = StdinStream(b'abc')
+        st.start(w)
+        for i in range(1000):
+            if not st.write(b'x'):
+                break
+            time.sleep(0.001)
+        self.assertTrue(st.closed)
+        # or when too much is waiting to be written
+        r, w = os.pipe()
+        st = StdinStream(b'', max_pending=8)
+        st.start(w)
+        with patch('kitty.scrollback_pager.log_error') as log_error:
+            self.assertFalse(st.write(b'123456789'))
+        log_error.assert_called_once()
+        os.close(r)
+        # the limit applies before the child is started too, the data given before is still written
+        r, w = os.pipe()
+        st = StdinStream(b'abc', max_pending=8)
+        self.assertTrue(st.write(b'def'))
+        with patch('kitty.scrollback_pager.log_error') as log_error:
+            self.assertFalse(st.write(b'ghi'))
+        log_error.assert_called_once()
+        st.start(w)
+        with open(r, 'rb') as f:
+            self.ae(f.read(), b'abcdef')
 
     def test_wrapping_serialization(self):
         from kitty.window import as_text

@@ -194,6 +194,54 @@ The major differences from :program:`less`:
   quitting, rather than not using the alternate screen
 
 
+.. _pager_secure_mode:
+
+Secure mode
+--------------
+
+As in :program:`less`, when :code:`LESSSECURE` is set in the environment, to
+any value, such as :code:`LESSSECURE=1` as :program:`systemd` sets when it runs
+the pager as root, the features that could be used to escape from the pager are
+disabled. :code:`PAGERSECURE`, which is not specific to :program:`less`, can be
+set instead, or as well, to the same effect. Their keys and commands show a
+message instead, and are not listed in the help. The features, with the names :program:`less` gives them, are:
+
+``shell``
+    Running shell commands with :kbd:`!`
+
+``pipe``
+    Piping the text to a shell command with :kbd:`|`
+
+``examine``
+    Showing other files, or reading the file shown again, with :code:`:edit`.
+    The files given on the command line can still be shown with :code:`:next`
+    and the other commands that go through them.
+
+``logfile``
+    Saving the text to a file, with :kbd:`s`, :code:`:write`, :code:`:save` and
+    :code:`:wq path`
+
+``stop``
+    Suspending the pager to the shell, with :kbd:`ctrl+z`, :code:`:suspend` and
+    the :code:`SIGTSTP` signal
+
+``osc8``
+    Opening hyperlinks with the program of :option:`--open-link-with <kitty
+    +kitten pager --open-link-with>`, they are opened by asking the terminal to
+    open them instead
+
+``lesskey``
+    Running programs with :code:`geninclude` in :file:`pager.conf`,
+    :file:`kitty.conf` and :option:`--override <kitty +kitten pager
+    --override>`, the rest of their options are still used
+
+:code:`LESSSECURE_ALLOW` can be set to a comma separated list of the names of
+features, or abbreviations of them, that are not disabled, as in
+:program:`less`. Names of features of :program:`less` that the pager does not
+have are accepted, and names that are not known, or are the abbreviations of
+more than one, are told of in the status line.
+
+
 .. _scrollback_pager_features:
 
 As the scrollback pager of kitty
@@ -203,8 +251,9 @@ It is the default :opt:`scrollback_pager` of kitty, which shows the scrollback,
 and the output of commands, with it. kitty adds the options it needs to its
 command line, those that are not in it already: :option:`--role=scrollback
 <kitty +kitten pager --role>`, :option:`--wrap-markers <kitty +kitten pager
---wrap-markers>` and the line and cursor to start at, so options of your own
-can be added to it, for instance::
+--wrap-markers>`, :option:`--live-input <kitty +kitten pager --live-input>` and
+the line and cursor to start at, so options of your own can be added to it, for
+instance::
 
     scrollback_pager kitten pager --chop-long-lines
 
@@ -232,6 +281,32 @@ line lists them. The features are:
     --stdin-add-line-wrap-markers`, so that the pager can wrap the lines at
     the width of its window. INPUT_LINE_NUMBER and CURSOR_LINE then still count
     the rows of the screen.
+
+``live``
+    STDIN stays open while the pager runs, and kitty appends the lines the
+    window gets to it, as they scroll into the scrollback, until either window
+    is closed. The text then has the rows of the screen above the cursor only,
+    the rows from that of the cursor are appended when they scroll into the
+    scrollback, so INPUT_LINE_NUMBER can be the last line of the text, and
+    there is no cursor. The text of the alternate screen is not live. kitty
+    stops writing to a pager that does not read STDIN, once a lot is waiting to
+    be written. With ``images``, the lines appended place their images too,
+    which kitty copies to the screen of the pager before it writes them, and
+    an image keeps the id the pager refers to it by.
+
+``live-tail``
+    As ``live``, but the text also has the rows of the screen, up to the
+    cursor or the last row that is not blank, which change as the window gets
+    output, and there is a cursor. They follow :code:`ESC P
+    @kitty-pager-tail|start ESC \\`, which starts the tail of the text, that
+    the pager is to remove when it reads :code:`ESC P @kitty-pager-tail|drop
+    ESC \\`. kitty writes the drop, the lines that scrolled into the scrollback,
+    the start and the rows of the screen, whenever they change. A row that the
+    window pulls back from the scrollback to the screen, as when it gets
+    taller, stays in the text as it was, and is not in the tail. The output of
+    a command that is running, shown with :ac:`show_last_command_output` and
+    the like, is live in the same way, until the command finishes, when kitty
+    writes the drop and the rest of the output, and closes STDIN.
 
 kitty sets :envvar:`KITTY_PAGER_PROVIDED` in the environment of the pager to
 the features the text it is given has, separated by commas, as the images are

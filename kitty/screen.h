@@ -39,7 +39,8 @@ typedef struct SmoothScrollCommand {
 
 typedef struct {
     bool mLNM, mIRM, mDECTCEM, mDECSCNM, mDECOM, mDECAWM, mDECCOLM, mDECARM, mDECCKM, mCOLOR_PREFERENCE_NOTIFICATION, mBRACKETED_PASTE, mFOCUS_TRACKING,
-        mDECSACE, mHANDLE_TERMIOS_SIGNALS, mINBAND_RESIZE_NOTIFICATION, mPASTE_EVENTS, mVISIBILITY_REPORTS, mDETAILED_MOUSE_EVENTS, mBDSM, mBIDI_AUTODETECT;
+        mDECSACE, mHANDLE_TERMIOS_SIGNALS, mINBAND_RESIZE_NOTIFICATION, mPASTE_EVENTS, mVISIBILITY_REPORTS, mDETAILED_MOUSE_EVENTS, mBDSM, mBIDI_AUTODETECT,
+        mIME_INPUT;
     MouseTrackingMode mouse_tracking_mode;
     MouseTrackingProtocol mouse_tracking_protocol;
 } ScreenModes;
@@ -501,6 +502,7 @@ bidi_layout_moved(Screen *self) {
     ((pixel_scroll_enabled(screen) && (screen)->cell_size.height) ? (float)(rendered_pixel_scroll_offset_y(screen) / (double)(screen)->cell_size.height) : 0.f)
 
 void screen_align(Screen *);
+void screen_wake_live_readers(Screen *self);
 void screen_garbage_collect_text_cache(Screen *screen);
 void screen_garbage_collect_style_table(Screen *screen);
 void screen_restore_cursor(Screen *);

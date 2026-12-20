@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -40,6 +41,12 @@ func load_config(opts *Options) (*Config, error) {
 // The entry point of the kitten
 func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	args, start_commands := split_start_commands(args)
+	disabled, bad_allowed := disabled_features(os.Getenv("LESSSECURE"), os.Getenv("PAGERSECURE"), os.Getenv("LESSSECURE_ALLOW"))
+	if disabled&feature_lesskey != 0 {
+		// the config files, pager.conf and kitty.conf, which is read in
+		// several places, run no programs, see secure.go
+		config.SetGenincludeAllowed(false)
+	}
 	conf, err := load_config(opts)
 	if err != nil {
 		return 1, err
@@ -72,14 +79,16 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	if err != nil {
 		return 1, err
 	}
-	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers}
+	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers, live: opts.LiveInput}
 	// the colors change with those of the terminal, see colors.go
 	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
 	if err != nil {
 		return 1, err
 	}
 	app := new_app(lp, conf, src, name, opts.Follow)
+	app.disabled = disabled
 	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
+	app.live_input = opts.LiveInput
 	// the other files are read without the locator of the rows of the start, see files.go
 	app.file_opts.input = in_opts
 	if opts.WrapMarkers {
@@ -98,7 +107,8 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 		in_opts.highlight = &highlight_spec{path: path, syntax: syntax}
 	}
-	if opts.QuitIfOneScreen && !opts.Follow && len(args) < 2 {
+	// live input does not end, so whether it fits is not known
+	if opts.QuitIfOneScreen && !opts.Follow && !opts.LiveInput && len(args) < 2 {
 		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {
 			if err == nil {
 				// the input as it is, as less does, so that the terminal wraps
@@ -124,7 +134,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	app.read_kitty_options = func() kitty_options { return read_kitty_options(conf, read_kitty_config) }
 	kitty_opts := app.read_kitty_options()
 	app.use_kitty_options(kitty_opts)
-	app.message = kitty_opts.message()
+	app.message = strings.Join(utils.Filter([]string{kitty_opts.message(), bad_allowed}, func(x string) bool { return x != "" }), "; ")
 	mouse_tracking := kitty_opts.mouse_tracking()
 	// The serials of the events are needed to ask the terminal to open hyperlinks
 	lp.MouseTrackingMode(mouse_tracking).DetailedMouseEvents().ReportKeySerials()
@@ -176,6 +186,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	lp.OnFocusChange = app.on_focus_change
 	lp.OnResize = app.on_resize
 	lp.OnResumeFromStop = app.on_resume
+	lp.OnSIGTSTP = app.on_stop
 	lp.OnWakeup = app.on_wakeup
 	lp.OnKeyEvent = app.on_key_event
 	lp.OnText = app.on_text

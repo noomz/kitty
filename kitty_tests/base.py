@@ -101,6 +101,9 @@ class Callbacks:
     def notify_child_of_resize(self):
         self.num_of_resize_events += 1
 
+    def on_live_history_input(self) -> None:
+        self.num_of_live_history_wakeups += 1
+
     def on_reset(self, is_hard_reset: bool = True) -> None:
         if self.pty is not None:
             self.pty.reset_termios_state()
@@ -203,6 +206,7 @@ class Callbacks:
         self.cc_buf.append((str(data, 'utf-8'), is_partial))
 
     def clear(self) -> None:
+        self.num_of_live_history_wakeups = 0
         self.wtcbuf = b''
         self.iconbuf = ''
         self.titlebuf = []
@@ -405,6 +409,8 @@ class SharedTestStep(TypedDict, total=False):
     cmd_output_ansi: dict[str, str]
     # the ANSI text of the output, placing the images in it
     cmd_output_ansi_placements: dict[str, str]
+    # the first row of the output, negative in the history, and the number of its rows, empty if there is none
+    cmd_output_range: dict[str, list[int]]
     as_text: dict[str, str]
     continued: dict[str, bool]
     hyperlink_ids: dict[str, list[int]]
@@ -1042,6 +1048,9 @@ class BaseTest(TestCase):
                     output: list[str] = []
                     s.cmd_output(int(which), output.append, as_ansi, False, False, False, with_placements)
                     self.ae(text, ''.join(output), f'{msg} {key}: {which}')
+            for which, expected in step.get('cmd_output_range', {}).items():
+                r = s.cmd_output_range(int(which))
+                self.ae(expected, list(r) if r is not None else [], f'{msg} cmd_output_range: {which}')
             if 'as_text' in step:
                 from kitty.window import as_text
 

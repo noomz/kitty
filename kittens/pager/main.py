@@ -753,6 +753,17 @@ that the screen wrapped are joined and wrapped again at the width of the
 window.
 
 
+--live-input
+type=bool-set
+The input is the history of a window that kitty keeps appending the lines
+the window gets to, while the pager runs. The line of :option:`--line` is
+then shown as soon as it is read, as the input does not have the lines to fill
+the window from it until the window gets them. The tail of the input, from the
+:code:`ESC P @kitty-pager-tail|start ESC \\\\` marker, is removed when a
+:code:`ESC P @kitty-pager-tail|drop ESC \\\\` marker is read, as kitty replaces
+the rows of the screen of the window with the text they then have.
+
+
 --syntax
 default=auto
 Whether to highlight the syntax of a file, when it is source code that is not
@@ -777,7 +788,9 @@ were clicked on in the terminal, using the :doc:`protocol to open URLs
 hyperlinks, respecting :opt:`allow_hyperlinks` and its :doc:`open actions
 </open_actions>`, on the computer it runs on, even when the pager runs on
 another one over SSH. Links are not opened in terminals that do not support
-this protocol, unless this option is used.
+this protocol, unless this option is used. It is not used in secure mode,
+when :code:`LESSSECURE` or :code:`PAGERSECURE` is set, see
+:ref:`pager_secure_mode`.
 
 
 --config
