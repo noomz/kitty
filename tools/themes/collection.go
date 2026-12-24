@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kovidgoyal/kitty/tools/cli"
 	"github.com/kovidgoyal/kitty/tools/config"
@@ -647,9 +648,10 @@ func (self *Theme) Settings() (map[string]string, error) {
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line != "" && line[0] != '#' {
-				key, val, found := strings.Cut(line, " ")
-				if found {
-					self.settings[key] = val
+				// the key and value can be separated by any whitespace, as
+				// in ConfigParser
+				if idx := strings.IndexAny(line, " \t"); idx > -1 {
+					self.settings[line[:idx]] = strings.TrimSpace(line[idx+1:])
 				}
 			}
 		}
@@ -964,7 +966,8 @@ func (self *Themes) ApplySearch(expression string, marks ...string) []string {
 		positions := m.Positions
 		for i := len(positions) - 1; i >= 0; i-- {
 			p := positions[i]
-			text = text[:p] + mark_before + text[p:p+1] + mark_after + text[p+1:]
+			_, n := utf8.DecodeRuneInString(text[p:])
+			text = text[:p] + mark_before + text[p:p+n] + mark_after + text[p+n:]
 		}
 		ans = append(ans, text)
 		self.index_map = append(self.index_map, m.Text)

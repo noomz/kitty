@@ -37,6 +37,7 @@ def region_of(w):
 
 class SessionWindow(CountingWindow):
     last_focused_at = 1.0
+    child = SimpleNamespace(remote_domain='')
 
     def serialized_child(self, ser_opts: SaveAsSessionOptions) -> SerializedChild:
         return SerializedChild()
@@ -1611,6 +1612,8 @@ class TestFloats(BaseTest):
         q.add_window(windows, popup, floating=parse_float_spec('size=10x5'))
         tab.relayout()
         self.assertIs(windows.modal_window, popup)
+        for w in tab:
+            w.child = SimpleNamespace(domain_address='')
 
         class TM(SimpleNamespace):
             def __iter__(self):

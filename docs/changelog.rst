@@ -144,6 +144,16 @@ Detailed list of changes
   --dock-spec`, the :code:`--dock-edge`, :code:`--dock-size` and
   :code:`--dock-skip-focus` options are deprecated
 
+- Run programs in :doc:`domains </kittens/daemon>` so that they keep running when kitty
+  quits, using :option:`launch --domain`. Use :ac:`connect_domain` to get their
+  windows back, arranged as they were, or :ref:`kitty +connect <domain_connect_cli>` to start kitty
+  connected to a domain, without needing to configure anything. Use :code:`kitten
+  domain` to list the domains and the programs in them. Domains can also be on
+  :ref:`other computers <domain_ssh>`, using ssh. Session files can use domains
+  as well, with the new ``domain`` keyword. The programs in domains keep running
+  when kitty is updated. Other kitty instances can :ref:`view the windows
+  <domain_read_only>` of a domain while they are being used (:iss:`11109`)
+
 - The confirmations and questions kitty asks, such as when closing a tab or OS
   window or when a program wants to read the clipboard, are now shown in
   translucent popups floating over the window, sized to fit.
@@ -159,7 +169,8 @@ Detailed list of changes
   and has a scrollbar, with search marks, incremental searching, hyperlinks and various
   other advanced features. The scrollback it shows is live, it follows the output of the
   window, including the changes to its screen, while it is open, as does the output
-  of a command that is running, until it finishes.
+  of a command that is running, until it finishes. It can also be used to
+  :ref:`read man pages <pager_man>`.
 
 - A new :doc:`choose-app kitten </kittens/choose-app>` to choose the
   application used to open files and URLs from a grid of icons, with a
@@ -255,11 +266,75 @@ Detailed list of changes
 - Linux: Add translations of the names and descriptions in the desktop files
   for many languages
 
+- xz compressed versions of the standalone kitten binaries are now provided,
+  ~70% smaller, and are used automatically by the :doc:`ssh kitten
+  </kittens/ssh>` to install kitten on remote machines that have :program:`xz`
+  and by :code:`kitten update-self`
+
+- Syntax highlighting in the :doc:`diff </kittens/diff>`, :doc:`pager
+  </kittens/pager>` and :doc:`choose-files </kittens/choose-files>` kittens now
+  uses tree-sitter grammars, making it several times faster and more accurate,
+  and kitten starts up faster
+
+- The :doc:`diff </kittens/diff>`, :doc:`pager </kittens/pager>` and
+  :doc:`choose-files </kittens/choose-files>` kittens now highlight the syntax
+  of :file:`kitty.conf`, the other config files of kitty and session files
+
+- kitten @: Fix connecting to kitty via ``ip4:``, ``ip6:`` and IPv6 addresses
+  not enclosed in brackets, such as ``tcp6:::1:1234``, which is the form in
+  :envvar:`KITTY_LISTEN_ON` when kitty listens on such an address. Also
+  ``tcp4:`` and ``tcp6:`` with IP addresses now use the specified address family
+
+- Fix an IPv6 address in the :opt:`listen_on` setting being discarded when
+  picking a random port, causing kitty to listen for remote control connections
+  on all network interfaces instead of the specified one, for example,
+  ``tcp6:[::1]:0``
+
 - macOS: kitty now requires macOS 14 or newer
 
 - Building kitty now requires libfribidi, libbrotlidec (except on macOS), the
   shader-slang development files and a C++ compiler and, for the Vulkan
   driver, the Vulkan headers
+
+- Fix :code:`kitten @ resize-os-window --action=toggle-fullscreen` reporting an
+  error when leaving fullscreen
+
+- :option:`kitty --start-as`:code:`=normal` now overrides the window state from
+  the session file and the one remembered because of :opt:`remember_window_size`.
+  Its default is now :code:`auto`
+
+- macOS: Fix an OS window losing its transparency or being unable to toggle
+  fullscreen when macOS fails to make it enter or leave fullscreen
+
+- macOS: Fix an OS window closed before it could become fullscreen being
+  remembered as not fullscreen
+
+- Fix the size of the screen being remembered as the OS window size, or saved in
+  a session file, when the window manager, rather than kitty, made the OS window
+  fullscreen
+
+- :opt:`remember_window_size` now also remembers whether the last OS window was
+  fullscreen, so closing a fullscreen OS window makes the next one start
+  fullscreen. This includes OS windows made fullscreen with
+  :option:`kitty --start-as` or a session file. Use
+  :option:`kitty --start-as`:code:`=normal` to not start fullscreen, or set
+  :opt:`remember_window_size` to :code:`no` (:pull:`11167`)
+
+- macOS: Fix OS windows created fullscreen sometimes not becoming fullscreen
+  (:pull:`11167`)
+
+- X11: Fix the OS window position drifting by the size of the window
+  decorations every time it is restored, with window managers such as i3
+
+- X11: Fix the wrong OS window position being remembered, or saved in a session
+  file, when the window manager, rather than kitty, made the OS window
+  fullscreen
+
+- :opt:`remember_window_position` now also applies to an OS window created when
+  there are no others, such as by clicking the dock icon on macOS. Also fix the
+  wrong position being remembered for fullscreen OS windows, and the position
+  being ignored after closing one on macOS. Session files now also record the
+  monitor a fullscreen OS window is currently on (:pull:`11161`)
 
 - Fix several crashes: when pressing a key immediately after clicking a
   hyperlink that opens an overlay window (:iss:`10953`), when a watcher
@@ -341,6 +416,10 @@ Detailed list of changes
   still being applied to mouse events, such as scrolling, in the unfocused
   kitty window (:iss:`11113`)
 
+- IBus: Fix a key release forwarded by the input method being treated as a
+  second key press, which, for example, caused one forwarded :kbd:`Backspace` to
+  erase two characters (:iss:`11180`)
+
 - Wayland/X11: Fix programs dragging data into kitty not being told the
   correct result of the drop, and dropping files into programs such as the
   dnd kitten failing silently on X11 (:iss:`10944`)
@@ -349,6 +428,9 @@ Detailed list of changes
   substitution being garbled, and :ref:`clone-in-kitty <clone_shell>` hanging
   when ``PATH`` contains a space (:pull:`11004`) or dropping environment
   variables on bash >= 5.2
+
+- ssh kitten: Fix running a command on the remote host failing for most commands
+  when :opt:`kitten-ssh.interpreter` is set to python
 
 - ssh kitten: Split the destination into user and host at the last ``@``, like
   ssh does, so that :file:`ssh.conf` settings apply to user names containing
@@ -391,6 +473,12 @@ Detailed list of changes
   deleting several space delimited words across a line break deleting the wrong
   text (:pull:`11106`)
 
+- ssh kitten: Fix a working directory reported by a program via OSC 7 being able
+  to run commands on the remote host when opening a new window with the current
+  working directory on hosts where :file:`/bin/sh` is bash. Now only simple
+  ``$VAR`` and ``${VAR}`` references are expanded in the :opt:`cwd <kitten-ssh.cwd>`
+  and :opt:`env <kitten-ssh.env>` options, matching the documentation
+
 - :code:`kitten @ launch`: A new :option:`kitten @ launch --capture-output` option to get the output of
   the program along with its exit code when using :option:`kitten @ launch --wait-for-child-to-exit`,
   which now reports the exit code of the program, not of the shell run after it, with
@@ -408,6 +496,9 @@ Detailed list of changes
   sending the notification separately from the notification icon, with the new
   ``N`` key and the :option:`kitty +kitten notify --app-icon` option (:iss:`11132`)
 
+- :opt:`filter_notification`: Fix rules such as ``type:chat or title:Ready``
+  being ignored when a notification has no type or none of its types match
+
 - Line editing in kittens: Fix command history from other running instances,
   such as other :code:`kitten @` shells, being lost when saving history
   (:pull:`11142`)
@@ -416,6 +507,244 @@ Detailed list of changes
   (IME) with the private mode ``737769`` from the foot terminal or its alias
   ``8441`` from RLogin, for example, to disable the IME in the normal mode of
   vim. On macOS the mode is reported but has no effect yet (:iss:`10142`)
+
+- URL detection: Fix URLs in brackets that themselves contain brackets, such as
+  ``(https://en.wikipedia.org/wiki/Mercury_(planet))``, being cut short when
+  hovering or using the hints kitten (:pull:`11145`)
+
+- Match :opt:`url_prefixes` such as ``git+ssh`` and ``web.demo`` literally in the
+  hints kitten and when quoting URLs pasted at a shell prompt
+
+- Hints kitten: Fix :opt:`url_prefixes` containing commas, repeated spaces or
+  upper case letters being read differently than by kitty itself, and empty
+  entries in it or in ``--url-prefixes`` causing text such as ``://example``
+  to be matched
+
+- Add support for JPEG XL images, including animated ones, to the builtin image
+  engine. They can now be used with the icat kitten, :opt:`background_image`,
+  :opt:`window_logo_path`, the choose files kitten previews and so on, without
+  needing ImageMagick
+
+- diff kitten: Fix a "line mismatch" error when diffing files that contain a
+  carriage return in the middle of a line (:pull:`11150`)
+
+- OSC 52: Fix large copies to the primary selection being cut short and written
+  to the clipboard instead, and large copies to both the clipboard and the
+  primary selection not being written to the primary selection (:pull:`11154`)
+
+- Legacy keyboard mode: Fix the keypad digits 1 to 8 pressed with modifiers
+  not being encoded the same as the corresponding main keyboard digits, as is
+  done for the keypad digits 0 and 9. So now, for example, :kbd:`alt+KP_5` sends
+  the same bytes as :kbd:`alt+5` and :kbd:`ctrl+KP_3` the same as :kbd:`ctrl+3`
+  (:pull:`11155`)
+
+- hints kitten: Fix a crash when the regular expression has a group that does
+  not participate in a match, such as an optional group or one side of an
+  alternation (:pull:`11152`)
+
+- Fix the area outside rounded window borders not matching the window margin when
+  using :opt:`background_opacity` or a :opt:`background_image` (:pull:`11156`)
+
+- Fix a rare failure to notice that a background process has exited, when it
+  exits immediately after being started
+
+- hints kitten: Fix a :option:`kitty +kitten hints --alphabet` with non-ASCII
+  characters, such as ``фывапролдж``, giving garbled hints that cannot be
+  selected by typing them (:pull:`11162`)
+
+- themes kitten: Fix the colors of themes from the collection that separate
+  the setting name from its value with tabs, such as PaperColor Light, being
+  missing from the preview and when used as the :opt:`kitten-ssh.color_scheme`
+  of the ssh kitten (:pull:`11163`)
+
+- Command line: Report an error when a single letter flag that takes a value is
+  not the last flag in a group, as kittens do, instead of crashing, as with
+  ``kitty -o1 font_size=12``, or silently ignoring the value, as with
+  ``kitty -T1 x`` (:pull:`11164`)
+
+- :doc:`Open actions <open_actions>`: Fix the regular expression in
+  ``fragment_matches`` being converted to lowercase, which meant that, for
+  example, ``^L[0-9]+$`` did not match ``#L12`` and ``\D`` was treated as
+  ``\d``. It is now case sensitive, like ``url`` (:pull:`11165`)
+
+- hints kitten: Report an error instead of crashing when
+  :option:`kitty +kitten hints --prefix-free` is used with a single character
+  alphabet
+
+- hyperlinked_grep kitten: Fix ``--kitten hyperlink`` having no effect unless
+  ``none`` was used, so that, for example, ``--kitten hyperlink=matching_lines``
+  still added hyperlinks to the file headers and context lines. Also fix
+  ``--kitten hyperlink=none`` not passing the command line directly to ``rg``.
+  Regressions from the port to Go in 0.28.0 (:pull:`11170`)
+
+- Line editing in kittens: Fix text deleted by several backward deletions in a
+  row, such as pressing :kbd:`ctrl+w` twice, being pasted back in the wrong
+  order by :kbd:`ctrl+y`, and line breaks being lost from text deleted across
+  lines (:pull:`11171`)
+
+- Line editing in kittens: Fix the cursor moving to another line when there is
+  no word to delete, which caused text pasted afterwards to go in the wrong
+  place
+
+- Line editing in kittens: Fix typing a numeric argument, such as with
+  :kbd:`alt+2`, between two deletions causing :kbd:`ctrl+y` to paste back only
+  the text of the second one
+
+- Fix :option:`kitten @ send-text --bracketed-paste` wrapping the text again
+  for every additional window when sending to multiple windows, and with
+  ``auto``, wrapping it for windows that have not turned on bracketed paste mode
+  (:pull:`11172`)
+
+- Fix :option:`kitten @ send-text --bracketed-paste` sending an extra empty
+  paste after text read from a file or STDIN, which some programs, such as the
+  Python REPL, report as an error
+
+- Fix :option:`kitten @ send-text --bracketed-paste` sending large amounts of
+  text as multiple pastes, which some programs, such as vim, turn into
+  corrupted text
+
+- Fix matching tabs by ``pid``, ``cwd`` and ``cmdline`` not working when
+  combined with other fields, as in ``title:code or cwd:/tmp`` or ``not
+  cwd:/tmp``, and a non-numeric ``index`` or ``recent`` giving a traceback
+  (:pull:`11174`)
+
+- icat kitten: Fix images placed in the first column with
+  :option:`kitty +kitten icat --place` being drawn one column to the right when
+  using Unicode placeholders, which is always the case in tmux (:pull:`11175`)
+
+- icat kitten: Fix an image slightly wider than its :option:`kitty +kitten icat
+  --place` rectangle sometimes being drawn at the current cursor position, or
+  followed by an extra newline, when aligned to the right or center
+
+- Custom shaders: The ``bloom``, ``crt``, ``crt-blue``, ``tft`` and ``negative``
+  shaders no longer redraw the screen every 50 ms while kitty is idle, as they
+  are static effects (:pull:`11177`)
+
+- diff kitten: Fix searching backwards and searching with a regular expression
+  not working, all searches were forward searches for plain text
+
+- Fix ``map`` and :opt:`kitten-diff.syntax_aliases` in the config files of
+  kittens, such as the :doc:`diff </kittens/diff>` kitten, not accepting tabs
+  between their parts (:pull:`11178`)
+
+- themes and choose-fonts kittens: Fix non-ASCII characters, such as the
+  ``é`` in Rosé Pine, being garbled when they are highlighted as part of a
+  search match (:pull:`11179`)
+
+- themes and choose-fonts kittens: Fix the highlight color of a search match
+  sometimes spilling over past the end of a long name that is truncated
+
+- choose-fonts kitten: Fix clicking on a family name in the list not selecting
+  it
+
+- :code:`kitten @ new-window`: Fix the :option:`kitten @ new-window --new-tab`,
+  :option:`kitten @ new-window --window-type` and
+  :option:`kitten @ new-window --title` options being ignored (:pull:`11185`)
+
+- :code:`kitten @ set-enabled-layouts`: Fix layouts with options, such as
+  ``tall:bias=70``, ``all``, comma separated lists and names with upper case
+  letters being rejected, even though they work in :opt:`enabled_layouts` and
+  :ac:`remote_control` mappings (:pull:`11187`)
+
+- Fix changing the enabled layouts, via :code:`kitten @ set-enabled-layouts` or
+  reloading the config, switching away from the current layout when it is only
+  enabled with options, such as ``tall:bias=70``
+
+- diff kitten: Fix two removed files with the same contents both being shown
+  as renamed to the same added file, instead of one of them being shown as
+  removed. A file with the same name is now preferred when picking which one
+  was renamed (:pull:`11186`)
+
+- Fix :code:`globinclude` in the config files of kittens, such as
+  :file:`diff.conf`, not matching the same files as in :file:`kitty.conf`, most
+  notably, ``**`` only matched a single directory instead of any number of them
+  (:pull:`11184`)
+
+- Fix using an absolute path with :code:`globinclude` in :file:`kitty.conf`
+  causing an error
+
+- Fix :ac:`toggle_layout` not switching back to the previous layout when the
+  name used differs in case from the enabled layout or omits some or all of its
+  options (:pull:`11192`)
+
+- Fix switching to the already active layout, for example with
+  :ac:`goto_layout`, causing the previously used layout to be forgotten, so that
+  :ac:`last_used_layout` and :ac:`toggle_layout` then did nothing
+
+- kitten @: Ignore trailing whitespace in passwords read from a file descriptor
+  with :option:`kitten @ --password-file`, as is done for files and STDIN, so
+  that, for example, ``--password-file fd:3 3<<<"$password"`` works
+  (:pull:`11173`)
+
+- kitten @: Fix passwords read from a file or STDIN with Windows line endings
+  not working, because the trailing carriage return was not removed
+
+- Fix the responses to DECRQSS queries for DECSACE and DECSCUSR not restoring
+  the setting when sent back. The rectangle extent was reported as ``1*x``,
+  which means the stream extent, and a blinking block cursor as ``0 q``, which
+  resets the cursor to the configured shape (:pull:`11190`)
+
+- Fix the CUU and CPL escape codes not stopping at the top margin of the
+  scroll region when the cursor starts below the region, and CUD and CNL not
+  stopping at the bottom margin when it starts above it, as xterm does
+  (:pull:`11191`)
+
+- Fix the VPR escape code stopping at the bottom margin of the scroll region
+  when not in origin mode, unlike in xterm
+
+- diff kitten: Fix selecting text with the mouse not copying it to the
+  clipboard when :opt:`copy_on_select` is set to ``yes``, and copy it to the
+  primary selection as well as the clipboard, as kitty does (:pull:`11193`)
+
+- diff kitten: Fix the changed part of a line not being highlighted when the
+  added or removed text is the same as the text next to it, as when ``x = 1``
+  is changed to ``x = 1 1``, or when a non-ASCII character is changed into
+  another one, as when ``café`` is changed to ``cafè`` (:pull:`11189`)
+
+- diff kitten: Fix a character not being highlighted when :opt:`kitten-diff.word_regex`
+  matches pieces of a line that touch each other
+
+- diff kitten: Fix nothing being highlighted in a changed line when only the
+  text between words, such as the whitespace, is changed and
+  :opt:`kitten-diff.word_diff_mode` is ``words``
+
+- diff kitten: Fix nothing being highlighted when the change is to only part of
+  a character made of multiple code points, such as the skin tone of an emoji or
+  a combining accent
+
+- diff kitten: Fix highlighted whitespace not being shown as highlighted when it
+  follows other whitespace
+
+- ssh kitten and kittens that run a shell: Fix :opt:`shell_integration` values
+  separated by tabs or more than one space being ignored, a single invalid
+  value causing all the others to be ignored, and the value from
+  :file:`kitty.conf` being used without being parsed. These could turn on shell
+  integration, or modification of the shell rc files, that had been turned off
+  (:pull:`11194`)
+
+- ``edit-in-kitty``: Fix ``--max-file-size`` making the kitten wait forever
+  without opening the editor, as the option was sent to kitty along with the
+  launch options, which kitty refused (:pull:`11196`)
+
+- ``edit-in-kitty``: Fix other cases of the kitten waiting forever: when an
+  option name was abbreviated or written with underscores, when using a
+  :option:`launch --type` that creates no window, and when kitty failed to start
+  the editor, which it now reports
+
+- :ac:`send_text`, :ac:`paste`: Fix an octal escape at the end of the text
+  being decoded as hexadecimal, or dropped when it has a single digit, so that,
+  for example, ``send_text all \033`` sent ``3`` instead of :kbd:`Esc`
+  (:pull:`11197`)
+
+- :ac:`send_text`, :ac:`paste`: Replace escapes for surrogate code points, such
+  as ``\ud800``, with U+FFFD, as :code:`kitten @` does, instead of creating
+  text that cannot be encoded
+
+- kitten @ ls: Fix ``--output-format=session`` being ignored and JSON being
+  output when used with ``--match``, ``--match-tab`` or ``--self``. The session
+  now has only the matching windows. Docked and floating windows are saved only
+  along with the windows they are attached to, and an error is reported if none
+  of the matching windows can be saved (:pull:`11198`)
 
 
 0.51.1 [2026-11-23]

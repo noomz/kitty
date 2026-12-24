@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from enum import Enum, IntEnum, auto
-from functools import lru_cache, partial
+from functools import lru_cache, partial, wraps
 from gettext import gettext as _
 from itertools import chain
 from re import Pattern
@@ -18,6 +18,7 @@ from time import time_ns
 from typing import (
     TYPE_CHECKING,
     Any,
+    Concatenate,
     Deque,
     Literal,
     NamedTuple,
@@ -25,7 +26,7 @@ from typing import (
     Union,
 )
 
-from .child import ProcessDesc
+from .child import ProcessDesc, default_env
 from .cli_stub import CLIOptions, SaveAsSessionOptions
 from .clipboard import ClipboardRequestManager, set_clipboard_string
 from .colors import ColorSchemes, SessionColorSchemes, parse_color_scheme_variants
@@ -40,6 +41,7 @@ from .constants import (
     unserialize_launch_flag,
     wakeup_io_loop,
 )
+from .domains import ssh_cmdline_for_domain
 from .fast_data_types import (
     CURSOR_BEAM,
     CURSOR_BLOCK,
@@ -180,12 +182,22 @@ class CwdRequest:
     @property
     def cwd_of_child(self) -> str:
         window = self.window
-        if not window:
-            return ''
+        if not window or window.child.remote_domain:
+            return ''  # there is no such directory on this computer
         reported_cwd = self.usable_reported_cwd(window)
-        if reported_cwd and not window.child_is_remote and (self.request_type is CwdRequestType.last_reported or window.at_prompt):
+        if reported_cwd and self.is_reported_cwd_current(window):
             return reported_cwd
         return self.cwd_of_process(window)
+
+    def is_reported_cwd_current(self, window: 'Window') -> bool:
+        return not window.child_is_remote and (self.request_type is CwdRequestType.last_reported or window.at_prompt)
+
+    @property
+    def is_from_process(self) -> bool:
+        "Whether modify_argv_for_launch_with_cwd() uses the directory of a process, rather than one the shell reported"
+        if (window := self.window) is None:
+            return False
+        return not self.usable_reported_cwd(window) or not (window.ssh_kitten_cmdline() or self.is_reported_cwd_current(window))
 
     def usable_reported_cwd(self, window: 'Window') -> str:
         reported_cwd = path_from_osc7_url(window.screen.last_reported_cwd) if window.screen.last_reported_cwd else ''
@@ -212,13 +224,14 @@ class CwdRequest:
                 server_args = [] if run_shell else list(argv)
                 from kittens.ssh.utils import set_cwd_in_cmdline, set_env_in_cmdline, set_server_args_in_cmdline
 
+                kitten = 'kitten' if window.child.remote_domain else kitten_exe()
                 if ssh_kitten_cmdline and ssh_kitten_cmdline[0] == 'kitten':
-                    ssh_kitten_cmdline[0] = kitten_exe()
+                    ssh_kitten_cmdline[0] = kitten
                 argv[:] = ssh_kitten_cmdline
                 set_cwd_in_cmdline(reported_cwd, argv)
                 set_server_args_in_cmdline(server_args, argv, allocate_tty=not run_shell)
                 if hold_after_ssh:
-                    argv[:0] = [kitten_exe(), 'run-shell']
+                    argv[:0] = [kitten, 'run-shell']
                 if env is not None:
                     # Assume env is coming from a local process so drop env
                     # vars that can cause issues when set on the remote host
@@ -251,7 +264,7 @@ class CwdRequest:
                         env.pop(k, None)
                     set_env_in_cmdline(env, argv, clone=False)
                 return ''
-            if not window.child_is_remote and (self.request_type is CwdRequestType.last_reported or window.at_prompt):
+            if self.is_reported_cwd_current(window):
                 return reported_cwd
         return self.cwd_of_process(window)
 
@@ -320,6 +333,7 @@ class WindowDict(TypedDict):
     in_alternate_screen: bool
     neighbors: NeighborsMap
     session_name: str
+    domain: str
     needs_attention: bool
     has_activity_since_last_focus: bool
     program_status: list[dict[str, Any]]
@@ -531,6 +545,18 @@ class WindowCreationSpec(NamedTuple):
     hold_after_ssh: bool = False
     spacing: tuple[str, ...] = ()
     user_vars: tuple[tuple[str, str], ...] = ()
+    domain: str = ''
+
+
+def ignored_when_read_only[**P](func: Callable[Concatenate['Window', P], None]) -> Callable[Concatenate['Window', P], None]:
+    """For requests from programs that must only be acted on by the kitty that controls the window"""
+
+    @wraps(func)
+    def wrapper(self: 'Window', /, *args: P.args, **kwargs: P.kwargs) -> None:
+        if not self.child.is_read_only:
+            func(self, *args, **kwargs)
+
+    return wrapper
 
 
 def pagerhist(screen: Screen, as_ansi: bool = False, add_wrap_markers: bool = True, upto_output_start: bool = False) -> str:
@@ -1056,6 +1082,7 @@ class Window:
     show_title_bar: bool = False  # must be set before calling set_geometry
     is_drag_target: bool = False  # highlight this window's title bar as a drop target
     child_died: bool = False
+    is_connect_placeholder: bool = False  # see StartupConnect.ensure_placeholder()
     # Set when the user confirmed closing this window or its tab
     close_confirmed: bool = False
     child_exit_status: int = 0
@@ -1139,6 +1166,7 @@ class Window:
         self.open_url_invalid_request_logged = False
         self.activation_token_invalid_request_logged = False
         self.ignore_focus_changes = self.initial_ignore_focus_changes
+        self.child = child
         self.override_title = override_title
         self.default_title = os.path.basename(child.argv[0] or appname)
         self.child_title = self.default_title
@@ -1156,12 +1184,12 @@ class Window:
         self.tabref: Callable[[], TabType | None] = weakref.ref(tab)
         self.destroyed = False
         self.geometry: WindowGeometry = WindowGeometry(0, 0, 0, 0, 0, 0)
+        self.fixed_screen_size: tuple[int, int] | None = None
         # The part of geometry in which the screen is drawn, without the title bar, if any
         self.render_geometry: WindowGeometry = self.geometry
         self._title_bar_screen: Any = None
         self.needs_layout = True
         self.is_visible_in_layout: bool = True
-        self.child = child
         cell_width, cell_height = cell_size_for_window(self.os_window_id)
         opts = get_options()
         self.screen: Screen = Screen(self, 24, 80, opts.scrollback_lines, cell_width, cell_height, self.id)
@@ -1279,7 +1307,8 @@ class Window:
 
     @property
     def title(self) -> str:
-        return self.override_title or self.child_title
+        ans = self.override_title or self.child_title
+        return _('[read-only] {}').format(ans) if self.child.is_read_only else ans
 
     def __repr__(self) -> str:
         return f'Window(title={self.title}, id={self.id})'
@@ -1314,7 +1343,7 @@ class Window:
 
     @property
     def has_running_program(self) -> bool:
-        return not self.at_prompt
+        return not self.at_prompt and not self.child.has_ended
 
     def matches(self, field: str, pat: MatchPatternType, active_session: str, most_recent_session: str) -> bool:
         if isinstance(pat, tuple):
@@ -1329,7 +1358,7 @@ class Window:
         if field == 'pid':
             return pat.pattern == str(self.child.root_pid)
         if field == 'title':
-            return pat.search(self.override_title or self.title) is not None
+            return pat.search(self.override_title or self.child_title) is not None
         if field in 'cwd':
             return pat.search(self.child.current_cwd or self.child.cwd) is not None
         if field == 'cmdline':
@@ -1337,6 +1366,11 @@ class Window:
                 if pat.search(x) is not None:
                     return True
             return False
+        if field == 'domain':
+            from .domains import names_of_domain
+
+            address = self.child.domain_address
+            return any(pat.search(x) is not None for x in (address, *names_of_domain(address)))
         if field == 'session':
             # Windows created in no session can belong to the session of their tab
             session_name = self.effective_session_name
@@ -1449,7 +1483,7 @@ class Window:
 
     def resize_child(self, current_pty_size: tuple[int, int, int, int]) -> bool:
         boss = get_boss()
-        boss.child_monitor.resize_pty(self.id, *current_pty_size)
+        self.child.resize(boss.child_monitor, self.id, current_pty_size)
         self.last_resized_at = monotonic()
         self.last_reported_pty_size = current_pty_size
         self.notify_child_of_resize()
@@ -1474,6 +1508,13 @@ class Window:
         elif boss.args.debug_rendering:
             print(f'[{monotonic():.3f}] SIGWINCH sent to child in window: {self.id} with size: {current_pty_size}', file=sys.stderr)
         return update_ime_position
+
+    def set_fixed_screen_size(self, size: tuple[int, int] | None) -> None:
+        """Make the screen have the specified number of lines and columns, no matter the
+        size of the window. If it does not fit, only the part with the cursor is shown."""
+        if size != self.fixed_screen_size:
+            self.fixed_screen_size = size
+            self.set_geometry(self.geometry)
 
     def set_geometry(self, new_geometry: WindowGeometry) -> None:
         if self.destroyed:
@@ -1501,13 +1542,15 @@ class Window:
             render_top = new_geometry.top
             render_bottom = new_geometry.bottom
 
-        if self.needs_layout or new_geometry.xnum != self.screen.columns or render_ynum != self.screen.lines:
-            self.screen.resize(max(0, render_ynum), max(0, new_geometry.xnum))
+        lines, columns = self.fixed_screen_size or (render_ynum, new_geometry.xnum)
+        if self.needs_layout or columns != self.screen.columns or lines != self.screen.lines:
+            self.screen.resize(max(0, lines), max(0, columns))
             self.needs_layout = False
             # the rows of the screen given to a live scrollback pager changed
             wake_live_feeds(self.id)
             call_watchers(weakref.ref(self), 'on_resize', {'old_geometry': self.geometry, 'new_geometry': new_geometry})
-        current_pty_size = (self.screen.lines, self.screen.columns, max(0, new_geometry.right - new_geometry.left), max(0, render_bottom - render_top))
+        lines, columns = (self.screen.lines, self.screen.columns) if self.fixed_screen_size is None else (max(1, render_ynum), max(1, new_geometry.xnum))
+        current_pty_size = (lines, columns, max(0, new_geometry.right - new_geometry.left), max(0, render_bottom - render_top))
         update_ime_position = False
         if current_pty_size != self.last_reported_pty_size:
             if self._pause_resize_notifications_to_child is None:
@@ -1520,6 +1563,12 @@ class Window:
         # Store original geometry for borders/padding calculations
         self.geometry = g = new_geometry
         self.render_geometry = g._replace(top=render_top, bottom=render_bottom)
+        content_right, content_bottom = g.right, render_bottom
+        if self.fixed_screen_size is not None:
+            # the rest of the window is blank
+            cell_width, cell_height = cell_size_for_window(self.os_window_id)
+            content_right = min(content_right, g.left + self.screen.columns * cell_width)
+            content_bottom = min(content_bottom, render_top + self.screen.lines * cell_height)
         # Set C-side render data with adjusted top/bottom for content area
         set_window_render_data(
             self.os_window_id,
@@ -1528,16 +1577,17 @@ class Window:
             self.screen,
             g.left,
             render_top,
-            g.right,
-            render_bottom,
+            content_right,
+            content_bottom,
             g.spaces.left,
             g.spaces.top,
-            g.spaces.right,
-            g.spaces.bottom,
+            g.spaces.right + g.right - content_right,
+            g.spaces.bottom + render_bottom - content_bottom,
             g.compensatory.left,
             g.compensatory.top,
-            g.compensatory.right,
-            g.compensatory.bottom,
+            g.compensatory.right + g.right - content_right,
+            g.compensatory.bottom + render_bottom - content_bottom,
+            self.fixed_screen_size is not None,
         )
         self.update_effective_padding()
 
@@ -1711,10 +1761,10 @@ class Window:
         get_boss().display_scrollback(self, text, title='Dump of lines', report_cursor=False)
 
     def write_to_child(self, data: str | bytes | memoryview) -> None:
-        if data:
+        if data and not self.child.is_read_only:
             if isinstance(data, str):
                 data = data.encode('utf-8')
-            if get_boss().child_monitor.needs_write(self.id, data) is not True:
+            if get_boss().child_monitor.needs_write(self.id, data) is not True and not self.child.is_disconnected:
                 log_error(f'Failed to write to child {self.id} as it does not exist')
 
     def title_updated(self) -> None:
@@ -1754,7 +1804,7 @@ class Window:
                 title = ''
             self.set_title(title)
             return
-        prefilled = self.title
+        prefilled = self.override_title or self.child_title
         if title in ('" "', "' '"):
             prefilled = ''
         get_boss().get_line(
@@ -1778,6 +1828,8 @@ class Window:
             self.call_watchers(self.watchers.on_set_user_var, {'key': key, 'value': val})
         else:
             self.call_watchers(self.watchers.on_set_user_var, {'key': key, 'value': None})
+        if self.child.domain_address:
+            get_boss().domains.on_layout_change()
 
     # screen callbacks {{{
 
@@ -1817,6 +1869,8 @@ class Window:
             # Other ConEmu OSC 9 sub-commands (9;9 cwd reporting is handled in the parser)
             log_error(f'Ignoring unsupported ConEmu OSC 9 command: {raw_data[:64]!r}')
             return
+        if self.child.is_read_only:
+            return  # the kitty that controls the window notifies the user
         get_boss().notification_manager.handle_notification_cmd(self.id, osc_code, raw_data)
 
     def clear_progress_if_needed(self, timer_id: int | None = None) -> None:
@@ -1967,9 +2021,14 @@ class Window:
 
         from .utils import SSHConnectionData
 
-        args = self.ssh_kitten_cmdline()
         conn_data: None | list[str] | SSHConnectionData = None
-        if args:
+        if self.child.remote_domain:
+            # The command lines are those reported by the other computer, so must not be run on this one
+            if any(os.path.basename((p['cmdline'] or [''])[0]) == 'ssh' for p in self.child.foreground_processes):
+                get_boss().show_error('Could not handle remote file', 'Files on a computer connected to from inside a domain cannot be opened')
+                return
+            conn_data = get_connection_data(ssh_cmdline_for_domain(self.child.remote_domain), extra_args=('kitten',))
+        elif self.ssh_kitten_cmdline():
             ssh_cmdline = sorted(self.child.foreground_processes, key=lambda p: p['pid'])[-1]['cmdline'] or ['']
             if 'ControlPath=' in ' '.join(ssh_cmdline):
                 idx = ssh_cmdline.index('--')
@@ -2075,6 +2134,7 @@ class Window:
     def osc_context(self, ctx_data: memoryview) -> None:
         pass  # this is systemd's useless OSC 3008 context protocol https://systemd.io/OSC_CONTEXT/
 
+    @ignored_when_read_only
     def activation_token_request(self, raw_data: memoryview) -> None:
         # OSC 5524, see docs/misc-protocol.rst
         from .activation_token import (
@@ -2163,6 +2223,7 @@ class Window:
             return 'ENOINPUT'
         return ''
 
+    @ignored_when_read_only
     def open_url_request(self, raw_data: memoryview) -> None:
         # OSC 5525, see docs/open-url-protocol.rst
         from .open_url_request import InvalidRequest, error_reply, is_remote_url, ok_reply, parse_request, query_reply
@@ -2270,9 +2331,15 @@ class Window:
             import shlex
             import subprocess
 
-            env = self.child.foreground_environ
+            env, cwd = self.child.foreground_environ, self.child.foreground_cwd
+            if self.child.remote_domain:
+                # those are of the other computer, which must not affect programs run on this one
+                env, cwd = default_env().copy(), None
             env['KITTY_CHILD_CMDLINE'] = ' '.join(map(shlex.quote, self.child.cmdline))
-            subprocess.Popen(cb, env=env, cwd=self.child.foreground_cwd, preexec_fn=clear_handled_signals)
+            try:
+                subprocess.Popen(cb, env=env, cwd=cwd, preexec_fn=clear_handled_signals)
+            except OSError as err:
+                log_error(f'Failed to run command_on_bell with error: {err}')
         # Mark as needing attention unless the user is looking at this window,
         # which requires both that it be the active window and that its OS
         # window have keyboard focus. Attention is cleared when the window gains focus.
@@ -2323,6 +2390,9 @@ class Window:
 
         if is_hard_reset and self.program_status.clear():
             self.program_status_changed()
+        # A reset also resets the escape code parser, discarding the rest of
+        # any OSC 52 being received in parts
+        self.clipboard_request_manager.abandon_incomplete_osc52_write()
         # A reset clears the color stack, so the session color schemes, which
         # are associated with color stack entries, are cleared as well
         if self.session_color_schemes.clear():
@@ -2409,6 +2479,7 @@ class Window:
         for result in get_capabilities(q, get_options(), self.id, self.os_window_id):
             self.screen.send_escape_code_to_child(ESC_DCS, result)
 
+    @ignored_when_read_only
     def handle_remote_cmd(self, cmd: memoryview) -> None:
         get_boss().handle_remote_cmd(cmd, self)
 
@@ -2420,10 +2491,11 @@ class Window:
         else:
             log_error(f'Invalid echo message received from client: {data!r}')
 
+    @ignored_when_read_only
     def handle_remote_ssh(self, msg: memoryview) -> None:
         from kittens.ssh.utils import get_ssh_data
 
-        for line in get_ssh_data(msg, f'{os.getpid()}-{self.id}'):
+        for line in get_ssh_data(msg, self.child.ssh_request_id or f'{os.getpid()}-{self.id}'):
             self.write_to_child(line)
 
     def handle_remote_color_scheme(self, msg: memoryview) -> None:
@@ -2484,6 +2556,7 @@ class Window:
         self.current_remote_data.append(rest)
         return ''
 
+    @ignored_when_read_only
     def handle_remote_edit(self, msg: memoryview) -> None:
         cdata = self.append_remote_data(msg)
         if cdata:
@@ -2491,6 +2564,7 @@ class Window:
 
             remote_edit(cdata, self)
 
+    @ignored_when_read_only
     def handle_remote_clone(self, msg: memoryview) -> None:
         cdata = self.append_remote_data(msg)
         if cdata:
@@ -2515,6 +2589,7 @@ class Window:
 
             clone_and_launch(cdata, self)
 
+    @ignored_when_read_only
     def handle_remote_askpass(self, msgb: memoryview) -> None:
         from .shm import SharedMemory
 
@@ -2577,6 +2652,7 @@ class Window:
             shm.close()
             log_error(f'Ignoring ask request with unknown type: {q}')
 
+    @ignored_when_read_only
     def handle_remote_print(self, msg: memoryview) -> None:
         text = process_remote_print(msg)
         print(text, end='', flush=True)
@@ -2591,9 +2667,11 @@ class Window:
     def send_cmd_response(self, response: Any) -> None:
         self.screen.send_escape_code_to_child(ESC_DCS, '@kitty-cmd' + json.dumps(response))
 
+    @ignored_when_read_only
     def file_transmission(self, data: memoryview) -> None:
         self.file_transmission_control.handle_serialized_command(data)
 
+    @ignored_when_read_only
     def clipboard_control(self, data: memoryview, is_partial: bool | None = False) -> None:
         if is_partial is None:
             self.clipboard_request_manager.parse_osc_5522(data)
@@ -2626,6 +2704,8 @@ class Window:
             self.watchers.on_cmd_startstop, {'is_start': False, 'time': end_time, 'cmdline': self.last_cmd_cmdline, 'exit_status': self.last_cmd_exit_status}
         )
 
+        if self.child.is_read_only:
+            return  # the kitty that controls the window notifies the user
         opts = get_options()
         when, duration, action, notify_cmdline, _ = opts.notify_on_cmd_finish
 
@@ -2793,6 +2873,7 @@ class Window:
             close_event = {'reason': 'window', 'cause': 'closed', 'confirmed': self.close_confirmed}
         self.call_watchers(self.watchers.on_close, dict(close_event))
         self.destroyed = True
+        self.child.on_window_destroyed()
         abort_active_streams_from(window_id=self.id)
         close_live_feeds_of(self.id)
         if self.clear_progress_timer:
@@ -2855,6 +2936,8 @@ class Window:
 
     @property
     def child_is_remote(self) -> bool:
+        if self.child.remote_domain:
+            return True
         for p in self.child.foreground_processes:
             q = list(p['cmdline'] or ())
             if q and os.path.basename(q[0]).lower() == 'ssh':
@@ -2921,7 +3004,7 @@ class Window:
                 urls = text.splitlines(keepends=False)
                 text = ' '.join(map(shlex.quote, urls))
             else:
-                prefixes = '|'.join(opts.url_prefixes)
+                prefixes = '|'.join(map(re.escape, opts.url_prefixes))
                 m = re.match(f'({prefixes}):(.+)', text)
                 if m is not None:
                     scheme, rest = m.group(1), m.group(2)
@@ -3067,6 +3150,7 @@ class Window:
             'in_alternate_screen': self.screen.is_using_alternate_linebuf(),
             'neighbors': neighbors_map,
             'session_name': self.created_in_session_name,
+            'domain': self.child.domain_address,
             'needs_attention': self.needs_attention,
             'has_activity_since_last_focus': self.has_activity_since_last_focus,
             'program_status': self.program_status.as_list(),
@@ -3127,7 +3211,7 @@ class Window:
         if self.child.root_pid != (pid := self.child.pid_for_cwd) and pid is not None:
             # we have a shell running some command
             if fcmd := self.child.cmdline_of_pid(pid):
-                if not os.path.isabs(fcmd[0]):
+                if not os.path.isabs(fcmd[0]) and not self.child.remote_domain:
                     from .child import abspath_of_exe
 
                     try:
@@ -3161,7 +3245,7 @@ class Window:
         serialized: SerializedChild | None = None,
     ) -> list[str]:
         "Return a launch command that can be used to serialize this window. Empty list indicates not serializable."
-        if self.actions_on_close or self.actions_on_focus_change or self.actions_on_removal:
+        if self.actions_on_close or self.actions_on_focus_change or self.actions_on_removal or self.child.is_temporary:
             # such windows are typically UI kittens. The actions are not
             # serializable anyway, so skip.
             return []
@@ -3191,6 +3275,8 @@ class Window:
                 ans.append(f'--watcher={wr}')
             if self.creation_spec.hold:
                 ans.append('--hold')
+            if self.creation_spec.domain:
+                ans.append(f'--domain={self.creation_spec.domain}')
         ans.extend(f'--var={k}={v}' for k, v in self.user_vars.items())
         ans.extend(self.padding.as_launch_args())
         ans.extend(self.margin.as_launch_args('margin'))
@@ -3220,6 +3306,8 @@ class Window:
         unserialize_data: dict[str, int | list[str] | str] = {'id': self.id}
         if sc.cmd_at_shell_startup:
             unserialize_data['cmd_at_shell_startup'] = sc.cmd_at_shell_startup
+        if self.creation_spec and self.creation_spec.domain:
+            unserialize_data['domain_group'], unserialize_data['domain_window'] = self.child.domain_group, self.child.uid_in_domain
         # Session parsing expands variables in options once, so every option
         # is escaped once here. Options whose already expanded values are
         # expanded again when the window is created, such as --env, must be
@@ -3706,10 +3794,7 @@ class Window:
         """,
     )
     def signal_child(self, *signals: int) -> None:
-        pid = self.child.pid_for_cwd
-        if pid is not None:
-            for sig in signals:
-                os.kill(pid, sig)
+        self.child.signal_foreground_process(*signals)
 
     @ac(
         'misc',

@@ -45,18 +45,6 @@ func (self *app) selection_bounds(line, row, max_x int) (start, end int) {
 	return self.selection.LineBounds(sel_line{line, row, max_x})
 }
 
-// Whether copy_on_select in kitty.conf is set to copy text that is selected
-// to the clipboard, as kitty does, see kitty_options. The private buffers of
-// kitty, that copy_on_select can be set to, cannot be copied to by a kitten.
-func is_copy_on_select_to_clipboard(val string) bool {
-	switch strings.ToLower(strings.TrimSpace(val)) {
-	// the boolean values are for backwards compatibility, as in kitty
-	case "clipboard", "y", "yes", "true":
-		return true
-	}
-	return false
-}
-
 // The row shown at y as a line of a selection, y is kept within the rows shown
 func (self *app) sel_line_at(y int) (sel_line, RowInfo) {
 	info := self.frame.Info
@@ -240,6 +228,9 @@ func (self *app) link_at(x, y int) row_link {
 // terminal replies later, see on_open_url_response(). The terminal opens it
 // when secure mode disables running programs to open links with, see secure.go.
 func (self *app) open_url(raw, text string, serial uint32) (string, error) {
+	if opened, msg, err := self.open_man_url(raw); opened {
+		return msg, err
+	}
 	if self.open_link_with == "" || self.disabled&feature_osc8 != 0 {
 		return "", self.request_open_url(raw, text, serial)
 	}

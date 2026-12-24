@@ -334,6 +334,80 @@ func TestYanking(t *testing.T) {
 	rl.perform_action(ActionKillNextWord, 1)
 	assert_items("three", "one two")
 	assert_text(" ")
+
+	// Backward kills go in front of the previous kill, forward kills after it,
+	// so that yanking gives back the text in its original order
+	kill := func(initial string, actions []Action, expected_text string, expected_items ...string) {
+		rl.ResetText()
+		rl.kill_ring.clear()
+		rl.add_text(initial)
+		for _, ac := range actions {
+			rl.perform_action(ac, 1)
+		}
+		assert_text(expected_text)
+		assert_items(expected_items...)
+	}
+	kill("foo bar", []Action{ActionKillPreviousSpaceDelimitedWord, ActionKillPreviousSpaceDelimitedWord}, "", "foo bar")
+	rl.perform_action(ActionYank, 1)
+	assert_text("foo bar")
+	kill("one two three", []Action{ActionKillPreviousWord, ActionKillPreviousWord, ActionKillPreviousWord}, "", "one two three")
+	kill("one two\nthree", []Action{ActionKillPreviousWord, ActionKillPreviousWord, ActionKillPreviousWord}, "", "one two\nthree")
+	rl.perform_action(ActionYank, 1)
+	assert_text("one two\nthree")
+	kill("one\ntwo", []Action{ActionMoveToStartOfDocument, ActionKillNextWord, ActionKillNextWord}, "", "one\ntwo")
+	rl.perform_action(ActionYank, 1)
+	assert_text("one\ntwo")
+	kill("abcdef", []Action{ActionCursorLeft, ActionCursorLeft, ActionCursorLeft, ActionKillToEndOfLine, ActionKillToStartOfLine}, "", "abcdef")
+	kill("abcdef", []Action{ActionCursorLeft, ActionCursorLeft, ActionCursorLeft, ActionKillToStartOfLine, ActionKillToEndOfLine}, "", "abcdef")
+	kill("one two three", []Action{ActionMoveToStartOfWord, ActionMoveToStartOfWord, ActionKillNextWord, ActionKillPreviousWord}, " three", "one two")
+	kill("one two three", []Action{ActionMoveToStartOfWord, ActionMoveToStartOfWord, ActionKillPreviousWord, ActionKillNextWord}, " three", "one two")
+	kill("aa bb cc", []Action{ActionMoveToStartOfWord, ActionKillToEndOfLine, ActionKillPreviousSpaceDelimitedWord, ActionKillPreviousSpaceDelimitedWord}, "", "aa bb cc")
+	kill("aa bb cc", []Action{ActionKillPreviousSpaceDelimitedWord, ActionCursorLeft, ActionKillPreviousSpaceDelimitedWord}, "aa  ", "bb", "cc")
+	kill("aa bb cc dd", []Action{ActionKillPreviousSpaceDelimitedWord}, "aa bb cc ", "dd")
+	rl.perform_action(ActionKillPreviousSpaceDelimitedWord, 2)
+	assert_text("aa ")
+	assert_items("bb cc dd")
+
+	// Typing a numeric argument does not break a chain of kills
+	rl.ResetText()
+	rl.kill_ring.clear()
+	rl.add_text("aa bb cc dd")
+	for _, ac := range []Action{ActionKillPreviousSpaceDelimitedWord, ActionNumericArgumentDigit2, ActionKillPreviousSpaceDelimitedWord} {
+		if err := rl.dispatch_key_action(ac); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assert_text("aa ")
+	assert_items("bb cc dd")
+
+	// A kill that finds no word does not move the cursor to another line
+	for _, c := range []struct {
+		text   string
+		cursor Position
+		action Action
+	}{
+		{"one\n", Position{X: 3}, ActionKillNextWord},
+		{"\none", Position{Y: 1}, ActionKillPreviousWord},
+		{"\none", Position{Y: 1}, ActionKillPreviousSpaceDelimitedWord},
+	} {
+		rl.ResetText()
+		rl.add_text(c.text)
+		rl.input_state.cursor = c.cursor
+		if err := rl.perform_action(c.action, 1); err != ErrCouldNotPerformAction {
+			t.Fatalf("%s on %#v did not fail: %v", c.action, c.text, err)
+		}
+		if diff := cmp.Diff(c.cursor, rl.input_state.cursor); diff != "" {
+			t.Fatalf("%s on %#v moved the cursor:\n%s", c.action, c.text, diff)
+		}
+		assert_text(c.text)
+	}
+
+	// A kill joined to an item that is no longer in the kill ring
+	kill("one two", []Action{ActionKillPreviousWord}, "one ", "two")
+	rl.kill_ring.clear()
+	rl.perform_action(ActionKillPreviousWord, 1)
+	assert_text("")
+	assert_items("one ")
 }
 
 func TestEraseChars(t *testing.T) {

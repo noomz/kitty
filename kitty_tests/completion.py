@@ -131,6 +131,7 @@ def completion(self: TestCompletion, tdir: str):
     add('kitty @ set-window-logo e e', all_words())
     add('kitty +ope', has_words('+open'))
     add('kitty +open -', has_words('-1', '-T'))
+    add('kitty +connect --', has_words('--type', '--read-only', '--session'))
 
     add('kitty -', has_words('-c', '-1', '--'), does_not_have_words('--config', '--single-instance'))
     add('kitty -c', all_words('-c'))
@@ -138,7 +139,7 @@ def completion(self: TestCompletion, tdir: str):
     add('kitty --s', has_words('--session', '--start-as'))
     add('kitty --session ', all_words(*session_files))
     add('kitty --start-as', all_words('--start-as'))
-    add('kitty --start-as ', all_words('minimized', 'maximized', 'fullscreen', 'normal', 'hidden'))
+    add('kitty --start-as ', all_words('minimized', 'maximized', 'fullscreen', 'normal', 'hidden', 'auto'))
     add('kitty -1 ', does_not_have_words('@ls', '@'))
     add('kitty --directory ', all_words('bin/', 'sub/'))
     add('kitty -1d ', all_words('exe1'))

@@ -3,6 +3,7 @@
 
 
 import enum
+import os
 import re
 import sys
 from collections import defaultdict
@@ -119,6 +120,8 @@ class InvalidMods(ValueError):
     'goto_session',
     'save_as_session',
     'close_session',
+    'connect_domain',
+    'detach_domain',
     'set_session',
     'command_palette',
 )
@@ -1057,7 +1060,7 @@ def background_images(x: str) -> tuple[str, ...]:
     from glob import glob
 
     x = resolve_abs_or_config_path(x, None)
-    return tuple(x for x in sorted(glob(x)) if x.rpartition('.')[-1].lower() in ('jpeg', 'jpg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif')) or (x,)
+    return tuple(x for x in sorted(glob(x)) if x.rpartition('.')[-1].lower() in ('jpeg', 'jpg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif', 'jxl')) or (x,)
 
 
 def filter_notification(val: str, current_val: dict[str, str]) -> Iterator[tuple[str, str]]:
@@ -1302,6 +1305,109 @@ def env(val: str, current_val: dict[str, str]) -> Iterable[tuple[str, str]]:
                 yield key, v
         else:
             yield val, DELETE_ENV_VAR
+
+
+def parse_ssh_domain_address(spec: str) -> str:
+    """Must match parse_ssh_address() in address.go"""
+    from urllib.parse import quote, unquote
+
+    def fail(reason: str) -> ValueError:
+        return ValueError(f'{spec!r} is not a valid address for a domain, {reason}')
+
+    def decode(x: str) -> str:
+        if re.search(r'%(?![0-9a-fA-F]{2})', x):
+            raise fail('it has an invalid percent encoding')
+        ans = unquote(x, errors='strict')
+        if has_control_characters(ans):
+            raise fail('it has control characters or invalid UTF-8')
+        return ans
+
+    if has_control_characters(spec):
+        raise fail('it has control characters or invalid UTF-8')
+    url, _, options = spec.partition(' ')
+    options = options.strip(' ')
+    try:
+        tuple(shlex_split(options))
+    except ValueError as err:
+        raise fail(f'its options are invalid: {err}')
+    if not url.startswith('ssh://'):
+        raise fail('it must start with ssh://')
+    authority, _, name = url[len('ssh://') :].partition('/')
+    name = decode(name.removesuffix('/'))
+    userinfo, has_user, host = authority.rpartition('@')
+    user = decode(userinfo.partition(';')[0])  # connection parameters, which OpenSSH ignores
+    if has_user and not user:
+        raise fail('the name of the user is empty')
+    if host.startswith('['):
+        host, sep, after = host[1:].partition(']')
+        if not sep or after[:1] not in ('', ':'):
+            raise fail('the IPv6 address is invalid')
+        has_port, port = after[:1], after[1:]
+    elif host.count(':') > 1:
+        raise fail('IPv6 addresses must be enclosed in brackets')
+    else:
+        host, has_port, port = host.partition(':')
+    if not host or host.startswith('-') or '[' in host or ']' in host:
+        raise fail('the name of the host is missing or invalid')
+    if has_port:
+        if not re.fullmatch(r'[0-9]+', port) or not 0 < int(port) < 65536:
+            raise fail('the port is invalid')
+        port = str(int(port))
+    ans = 'ssh://'
+    if user:
+        ans += quote(user, safe='') + '@'
+    ans += f'[{host}]' if ':' in host else host
+    if port:
+        ans += f':{port}'
+    if name:
+        ans += '/' + quote(name, safe='')
+    return f'{ans} {options}' if options else ans
+
+
+def has_control_characters(x: str) -> bool:
+    return any(ch < ' ' or '\x7f' <= ch < '\xa0' or '\ud800' <= ch <= '\udfff' or ch == '\ufffd' for ch in x)
+
+
+def parse_domain_address(spec: str) -> str:
+    """The canonical form of the address of a domain, so that there is only one connection to it. Must match ParseAddress() in address.go"""
+    spec = spec or 'local:'
+    scheme, sep, rest = spec.partition(':')
+    if not sep:
+        raise ValueError(f'{spec} is neither the name of a domain nor an address for one, addresses start with local:, unix: or ssh:')
+    match scheme:
+        case 'local':
+            if has_control_characters(rest):
+                raise ValueError(f'The name of a domain must not contain control characters or invalid UTF-8: {rest!r}')
+            return spec
+        case 'unix':
+            if rest.startswith('@'):
+                if sys.platform != 'linux':
+                    raise ValueError(f'Abstract UNIX sockets are only supported on Linux. Cannot use: {spec}')
+                if rest == '@':
+                    raise ValueError(f'The abstract UNIX socket has no name: {spec}')
+                return spec
+            path = os.path.expanduser(rest)
+            if not os.path.isabs(path):
+                raise ValueError(f'The path to the socket of a domain must be absolute, not: {spec}')
+            return f'{scheme}:/' + os.path.normpath(path).lstrip('/')
+        case 'ssh':
+            return parse_ssh_domain_address(spec)
+        case 'tcp':
+            raise ValueError(f'Domains using {scheme} are not supported yet: {spec}')
+    raise ValueError(f'Unknown type of domain: {scheme} in the address: {spec}')
+
+
+def domain(val: str, current_val: Container[str]) -> Iterable[tuple[str, str]]:
+    val = val.strip()
+    if not val:
+        return
+    name, _, address = val.partition(' ')
+    address = address.strip()
+    if not address:
+        raise ValueError(f'The domain {name} has no address')
+    if ':' in name or name in ('.', '!'):
+        raise ValueError(f'{name} cannot be used as the name of a domain')
+    yield name, parse_domain_address(address)
 
 
 def store_multiple(val: str, current_val: Container[str]) -> Iterable[tuple[str, str]]:

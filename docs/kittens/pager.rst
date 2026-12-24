@@ -38,8 +38,9 @@ Some of its features:
 * Show images, both those transmitted in the text and, as the
   :opt:`scrollback_pager` of kitty, those of the scrollback
 
-* Highlight the syntax of source code files, with :program:`pygments` style
-  color schemes, for light and dark terminals
+* Highlight the syntax of source code files, of :file:`kitty.conf` and the
+  other config files of kitty, and of :ref:`session files <sessions>`, with
+  :program:`pygments` style color schemes, for light and dark terminals
 
 * Follow text that grows, as :program:`tail -f` does, by pressing :kbd:`F`, or
   with :option:`--follow <kitty +kitten pager --follow>`
@@ -103,7 +104,9 @@ Keys                                        Action
 :kbd:`f` :kbd:`F` :kbd:`t` :kbd:`T`         Move to the next char typed in the line, or the previous one, or next to it
 :kbd:`;` :kbd:`,`                           Repeat the last of those moves, or in the other direction
 :kbd:`*` :kbd:`#`                           Search for the word of the cursor, forward or backward
+:kbd:`K` :kbd:`ctrl+]`                      Open the link at the cursor, or the man page of the word at the cursor, see :ref:`pager_man`
 :kbd:`{` :kbd:`}`                           Move to the empty line before or after the paragraph
+:kbd:`[[` :kbd:`]]`                         Move to the heading of the section before or after, in man pages, see :ref:`pager_man`
 :kbd:`%`                                    Move to the bracket that matches the next one in the line, or to the percentage of the text typed before
 :kbd:`gg` :kbd:`G`                          Move to the first or last line, or the line of the number typed before
 :kbd:`H` :kbd:`M` :kbd:`L`                  Move to the top, middle or bottom of the window
@@ -194,6 +197,52 @@ The major differences from :program:`less`:
   quitting, rather than not using the alternate screen
 
 
+.. _pager_man:
+
+Reading man pages
+--------------------
+
+To read man pages with the pager, set :code:`MANPAGER` in your shell's
+startup file::
+
+    export MANPAGER='kitten pager --role=man -o dark_man_bold_color=2 -o man_bold_color=2 -o dark_man_underline_color=3 -o man_underline_color=3'
+
+The pager shows the bold and underlined text of man pages, both when
+:program:`man` formats it with escape codes and, as on many systems, with the
+backspaces of the printers of old, where a char typed over itself is bold and
+over an underscore is underlined. The name of the page, such as
+:code:`ls(1)`, is shown in the status line when :program:`man` gives it, as
+:program:`man-db` does.
+
+The references to other man pages, such as :code:`ls(1)`, are links, that are
+opened in the pager, by clicking them or with :kbd:`o`, as other links are,
+or with :kbd:`K` or :kbd:`ctrl+]` in :ref:`cursor mode <pager_cursor_mode>`,
+which also open the page of the word at the cursor, when it is not a link.
+The page is formatted by :program:`man` for the width of the window, and
+:kbd:`ctrl+t` goes back to the page shown before, as in :program:`vim`.
+Opening pages runs :program:`man`, so it is disabled in :ref:`secure mode
+<pager_secure_mode>`, unless :code:`examine` is allowed.
+
+When the window is resized, the pages are formatted again for the new width,
+keeping the text at the top of the window in view. The page read from
+:program:`man` is formatted again only when :program:`man` gives its name,
+as :program:`man-db` does. Pages are not formatted again when :code:`MANWIDTH`
+is set, as then :program:`man` uses that width.
+
+:kbd:`alt+down` and :kbd:`alt+up` scroll to the next or previous section of
+the page, showing its heading at the top of the window, and :kbd:`]]` and
+:kbd:`[[` move to them in :ref:`cursor mode <pager_cursor_mode>`, as in
+:program:`vim`. The headings of sections are the lines that start in the first
+column, and those of subsections the lines indented by three spaces. In cursor
+mode, :kbd:`[` and :kbd:`]` start those keys, rather than going to the
+matching bracket, when showing man pages.
+
+To show the bold and underlined text, such as the headings and the arguments of
+commands, in colors, use the :opt:`man_bold_color
+<kitten-pager.man_bold_color>` and :opt:`man_underline_color
+<kitten-pager.man_bold_color>` options.
+
+
 .. _pager_secure_mode:
 
 Secure mode
@@ -213,7 +262,8 @@ message instead, and are not listed in the help. The features, with the names :p
     Piping the text to a shell command with :kbd:`|`
 
 ``examine``
-    Showing other files, or reading the file shown again, with :code:`:edit`.
+    Showing other files, or reading the file shown again, with :code:`:edit`,
+    and opening the man pages of links to them, see :ref:`pager_man`.
     The files given on the command line can still be shown with :code:`:next`
     and the other commands that go through them.
 

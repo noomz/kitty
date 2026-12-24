@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from unittest.mock import patch
 
 from kitty.constants import SOFTWARE_GPU_DRIVERS, available_gpu_drivers, gpu_driver_path, kitty_exe
 from kitty.fast_data_types import Color, test_cursor_blink_easing_function
@@ -159,6 +160,15 @@ class TestConfParsing(BaseTest):
         # several images, from a glob, cannot be one value
         keys = round_trip(opts._replace(background_image=(image, image + '2')))
         self.assertNotIn('background_image', keys)
+
+    def test_background_images_glob(self) -> None:
+        from kitty.guess_mime_type import guess_type
+        from kitty.options.utils import background_images
+
+        for name in ('a.png', 'b.JXL', 'c.webp', 'd.txt'):
+            open(os.path.join(self.tdir, name), 'w').close()
+        self.ae(background_images(os.path.join(self.tdir, '*')), tuple(os.path.join(self.tdir, x) for x in ('a.png', 'b.JXL', 'c.webp')))
+        self.ae(guess_type('/a/b.jxl'), 'image/jxl')
 
     def test_configured_background_image_change(self) -> None:
         # the options and the stored image follow the configured background
@@ -486,6 +496,15 @@ version
     t('-1 -v0', fails=True, version_called=True)
     t('-1 --version', fails=True, version_called=True)
     t('-f=3.142 --int 17', float=3.142, int=17)
+    # only the last flag in a group can take a value
+    for flag in 'slcif':
+        t(f'-{flag}1 x', fails=f'-{flag} flag must be followed by a value not another flag')
+        t(f'-{flag}0=x', fails=f'-{flag} flag must be followed by a value not another flag')
+    t('-s1', fails='-s flag must be followed by a value not another flag')
+    t('-1l', fails='-l flag must be followed by an argument')
+    t('-1s x y', leftover=['y'], bool_set=True, simple_string='x')
+    t('-10l=a -s b -1', bool_set=True, bool_reset=False, list=['a'], simple_string='b')
+    t('-01c b -l x', bool_set=True, bool_reset=False, choice='b', list=['x'])
 
 
 def font_size_clamping(self: 'BaseTest') -> None:
@@ -585,6 +604,10 @@ def launcher(self):
         test(cmdline, assertions)
 
     t('', original_argv=[kexe], argv=[])
+    for cmdline in ('-o1 font_size=12', '-ofont_size=12', '-1c1', '-T1 x'):
+        cp = subprocess.run([kexe, '+testing-launcher-code'] + cmdline.split(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.assertEqual(cp.returncode, 1, cmdline)
+        self.assertIn('must be followed by a value not another flag', cp.stderr.decode(), cmdline)
     t(
         '--title=xxx --start-as maximized -c=a -c b cat',
         title='xxx',
@@ -601,6 +624,10 @@ def launcher(self):
     t('+open -1 --help', argv=['+open', '-1', '--help'])
     si('+open -1 moose', argv=[kexe, '+open', '-1', 'moose'], open_urls=['moose'])
     si('+open -1 --instance-group=g x y', instance_group='g', open_urls=['x', 'y'])
+    # options of +connect can come after the name of the domain
+    si('+connect work -1 --instance-group=g', instance_group='g', argv=[kexe, '+connect', 'work', '-1', '--instance-group=g'])
+    si('+ connect work --session=moose -1', session='moose')
+    dt('+connect work --detach', detach_exec_argv=[kexe, '+connect', 'work', '--detach'])
     dt(
         '--detach --session=moose --detached-log=xyz',
         detached_log='xyz',
@@ -893,6 +920,10 @@ def conf_parsing(self):
     self.ae(opts.background_blur, 77)
     self.ae(opts.background_image_linear, True)
     self.ae(opts.background_image_layout, 'clamped')
+    # absolute and invalid globinclude patterns
+    opts = p(f'globinclude {base}/f?', num_err=0)
+    self.ae(opts.foreground, to_color('red'))
+    p('globinclude /', num_err=1)
     with open(os.path.join(self.tdir, 'a'), 'w') as a:
         print('background red', file=a)
         print('include b', file=a)
@@ -902,6 +933,15 @@ def conf_parsing(self):
     opts = p(f'include {a.name}', num_err=0, bad_line_num=1)
     self.ae(opts.foreground, to_color('red'))
     self.ae(opts.background, to_color('red'))
+    # globinclude with absolute and ~ paths
+    os.makedirs(os.path.join(self.tdir, 'aglob', 'sub'))
+    with open(os.path.join(self.tdir, 'aglob', 'sub', 'x.conf'), 'w') as f:
+        print('selection_foreground blue', file=f)
+    opts = p(f'globinclude {self.tdir}/aglob/**/*.conf', num_err=0)
+    self.ae(opts.selection_foreground, to_color('blue'))
+    with patch.dict(os.environ, {'HOME': self.tdir}):
+        opts = p('globinclude ~/aglob/*/x.conf', num_err=0)
+    self.ae(opts.selection_foreground, to_color('blue'))
 
     # remap_modifier. NOTE: parsing only. Whether the permutation is applied
     # simultaneously rather than sequentially is a property of

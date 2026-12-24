@@ -673,6 +673,9 @@ def get_options() -> Options:
 def glfw_primary_monitor_size() -> tuple[int, int]:
     pass
 
+def glfw_get_monitor_geometry() -> tuple[tuple[int, int, int, int], ...]:
+    pass
+
 def glfw_get_monitor_workarea() -> tuple[tuple[int, int, int, int], ...]:
     pass
 
@@ -1319,6 +1322,9 @@ class Screen:
     def visual_line(self, num: int) -> Line:
         pass
 
+    def cursor_position(self, line: int, column: int) -> None: ...
+    def linefeed(self) -> None: ...
+    def carriage_return(self) -> None: ...
     def draw(self, text: str) -> None:
         pass
 
@@ -1560,7 +1566,11 @@ def set_window_render_data(
     cp_top: int,
     cp_right: int,
     cp_bottom: int,
+    allow_crop: bool = False,
 ) -> None:
+    pass
+
+def test_update_crop(screen: Screen, columns: int, lines: int, steps: tuple[tuple[int, int, bool, int], ...]) -> tuple[tuple[int, int], ...]:
     pass
 
 def truncate_point_for_length(text: str, num_cells: int, start_pos: int = 0) -> int:
@@ -1606,7 +1616,7 @@ class ChildMonitor:
     def shutdown_monitor(self) -> None:
         pass
 
-    def inject_peer(self, fd: int) -> int: ...
+    def inject_peer(self, fd: int, is_domain: bool = False) -> int: ...
     def fail_next_accepts(self, n: int) -> int: ...
     def set_wakeup_fd(self, fd: int) -> None: ...
     def parse_input_once(self) -> bool: ...
@@ -1742,6 +1752,11 @@ def get_click_interval() -> float:
 def glfw_get_keyboard_repeat_interval() -> float:
     pass
 
+# Both return False if the connection is already closed. When fd is specified it
+# is sent with the message, and closed, even on failure.
+def send_message_to_domain(peer_id: int, data: bytes | memoryview, fd: int = -1) -> bool: ...
+def close_connection_to_domain(peer_id: int) -> bool: ...
+def peer_uid(fd: int) -> int: ...
 def send_data_to_peer(peer_id: int, data: Union[str, bytes], is_async_response: bool = False) -> None:
     pass
 
@@ -1850,7 +1865,7 @@ def get_clipboard_mime(ct: int, mime: Optional[str], callback: Callable[[bytes],
 def run_with_activation_token(func: Callable[[str], None], os_window_id: int = 0) -> bool: ...
 def toggle_os_window_visibility(os_window_id: int, visible: bool | Literal[-1] = -1, move_to_active_screen: bool = False) -> bool: ...
 def parse_cli_from_spec(
-    args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any]
+    args: list[str], names_map: dict[str, OptionDefinition], defval_map: dict[str, Any], interspersed_args: bool = False
 ) -> tuple[dict[str, tuple[Any, bool]], list[str]]: ...
 def layer_shell_config_for_os_window(os_window_id: int) -> dict[str, Any] | None: ...
 def set_layer_shell_config(os_window_id: int, cfg: LayerShellConfig) -> bool: ...

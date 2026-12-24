@@ -298,6 +298,25 @@
       {"screen": {}, "ops": [["draw", "1234512345123451234512345"], ["index"]], "lines": {"0": "12345", "1": "12345", "2": "12345", "3": "12345", "4": ""}},
       {"ops": [["draw", "1234512345123451234512345"], ["cursor_up", 5], ["reverse_index"]], "lines": {"0": "", "1": "12345", "2": "12345", "3": "12345", "4": "12345"}}
     ]},
+    {"name": "cursor_movement_with_margins", "screen": {"cols": 5, "lines": 6}, "steps": [
+      {"comment": "CUU, CUD, CPL and CNL stop at the margin they move towards, even when the cursor starts outside the region, as in xterm and the VT510", "input": "\\x1b[3;4r\\x1b[1;3H\\x1b[9B", "cursor": {"x": 2, "y": 3}},
+      {"input": "\\x1b[1;3H\\x1b[9E", "cursor": {"x": 0, "y": 3}},
+      {"input": "\\x1b[6;3H\\x1b[9A", "cursor": {"x": 2, "y": 2}},
+      {"input": "\\x1b[6;3H\\x1b[9F", "cursor": {"x": 0, "y": 2}},
+      {"comment": "Inside the region the cursor stops at both margins", "input": "\\x1b[3;3H\\x1b[9B", "cursor": {"x": 2, "y": 3}},
+      {"input": "\\x1b[9A", "cursor": {"x": 2, "y": 2}},
+      {"comment": "Beyond the margin it moves towards, the cursor stops at the edge of the screen", "input": "\\x1b[2;3H\\x1b[9A", "cursor": {"x": 2, "y": 0}},
+      {"input": "\\x1b[5;3H\\x1b[9B", "cursor": {"x": 2, "y": 5}},
+      {"input": "\\x1b[6;3H\\x1b[A", "cursor": {"x": 2, "y": 4}},
+      {"input": "\\x1b[1;3H\\x1b[B", "cursor": {"x": 2, "y": 1}}
+    ]},
+    {"name": "vertical_position_relative", "screen": {"cols": 5, "lines": 6}, "steps": [
+      {"input": "\\x1b[2;3H\\x1b[e", "cursor": {"x": 2, "y": 2}},
+      {"input": "\\x1b[2;3H\\x1b[3e", "cursor": {"x": 2, "y": 4}},
+      {"comment": "Unlike CUD, VPR ignores the margins, whether the cursor starts above or inside the region", "input": "\\x1b[3;4r\\x1b[1;3H\\x1b[9e", "cursor": {"x": 2, "y": 5}},
+      {"input": "\\x1b[3;3H\\x1b[9e", "cursor": {"x": 2, "y": 5}},
+      {"comment": "In origin mode VPR stops at the bottom margin", "input": "\\x1b[?6h\\x1b[1;3H\\x1b[9e", "cursor": {"x": 2, "y": 3}}
+    ]},
     {"name": "insert_and_delete_lines", "steps": [
       {"comment": "Lines are inserted at the cursor, pushing lines off the bottom of the screen", "screen": {}, "input": "00000\\r\\n11111\\r\\n22222\\r\\n33333\\r\\n44444\\x1b[2;1H\\x1b[2L", "lines": {"0": "00000", "1": "", "2": "", "3": "11111", "4": "22222"}},
       {"comment": "Within the margins, lines below the bottom margin are kept", "screen": {}, "input": "00000\\r\\n11111\\r\\n22222\\r\\n33333\\r\\n44444\\x1b[2;4r\\x1b[2;1H\\x1b[L", "lines": {"0": "00000", "1": "", "2": "11111", "3": "22222", "4": "44444"}},
@@ -440,6 +459,32 @@
       {"ops": [["tab"]], "cursor": {"x": 12}},
       {"comment": "Resizing the alt screen also preserves its tab stops", "screen": {}, "input": "\\x1b[?1049h"},
       {"ops": [["clear_tab_stop", 3], ["cursor_position", 1, 5], ["set_tab_stop"], ["resize", 2, 30], ["cursor_position", 1, 1], ["tab"]], "cursor": {"x": 4}}
+    ]},
+    {"name": "detect_url_brackets", "steps": [
+      {"screen": {"cols": 60, "lines": 4, "scrollback": 0}, "comment": "A URL in brackets keeps the brackets it contains, wherever the mouse is on it", "input": "(https://en.wikipedia.org/wiki/Foo_(bar)) and more"},
+      {"ops": [["detect_url", 1, 0], ["current_url_text"]], "result": "https://en.wikipedia.org/wiki/Foo_(bar)"},
+      {"ops": [["detect_url", 31, 0], ["current_url_text"]], "result": "https://en.wikipedia.org/wiki/Foo_(bar)"},
+      {"ops": [["detect_url", 35, 0], ["current_url_text"]], "result": "https://en.wikipedia.org/wiki/Foo_(bar)"},
+      {"ops": [["detect_url", 36, 0], ["current_url_text"]], "result": "https://en.wikipedia.org/wiki/Foo_(bar)"},
+      {"ops": [["detect_url", 39, 0], ["current_url_text"]], "result": "https://en.wikipedia.org/wiki/Foo_(bar)"},
+      {"ops": [["detect_url", 40, 0], ["current_url_text"]], "result": null, "comment": "The closing bracket that balances the one before the URL is not part of it"},
+      {"screen": {"cols": 60, "lines": 4, "scrollback": 0}, "comment": "Nested and repeated brackets", "input": "(https://a.com/f(x(1))(2)/y) z"},
+      {"ops": [["detect_url", 1, 0], ["current_url_text"]], "result": "https://a.com/f(x(1))(2)/y"},
+      {"ops": [["detect_url", 23, 0], ["current_url_text"]], "result": "https://a.com/f(x(1))(2)/y"},
+      {"screen": {"cols": 60, "lines": 4, "scrollback": 0}, "comment": "Text after a balanced bracket is still part of the URL", "input": "(https://ex.com/a_(b)c) d"},
+      {"ops": [["detect_url", 21, 0], ["current_url_text"]], "result": "https://ex.com/a_(b)c"},
+      {"screen": {"cols": 20, "lines": 4, "scrollback": 0}, "comment": "A bracket opened on one line is closed by the first char of the next", "input": "(https://ex.com/a_(b))"},
+      {"ops": [["detect_url", 3, 0], ["current_url_text"]], "result": "https://ex.com/a_(b)"},
+      {"screen": {"cols": 18, "lines": 4, "scrollback": 0}, "comment": "The closing bracket at the start of the next line still ends the URL", "input": "(https://ex.com/ab) x"},
+      {"ops": [["detect_url", 3, 0], ["current_url_text"]], "result": "https://ex.com/ab"},
+      {"screen": {"cols": 60, "lines": 4, "scrollback": 0}, "comment": "Quotes still end a quoted URL", "input": "\\x22https://a.com/x\\x22y"},
+      {"ops": [["detect_url", 3, 0], ["current_url_text"]], "result": "https://a.com/x"},
+      {"ops": [["detect_url", 17, 0], ["current_url_text"]], "result": null, "comment": "The mouse is after the closing quote"},
+      {"screen": {"cols": 20, "lines": 4, "scrollback": 0}, "comment": "A bracket opened on one line is closed in the middle of the next", "input": "(https://ex.com/a_(bcd)) z"},
+      {"ops": [["detect_url", 3, 0], ["current_url_text"]], "result": "https://ex.com/a_(bcd)"},
+      {"screen": {"cols": 40, "lines": 4, "scrollback": 0}, "comment": "The mouse is after the closing bracket, on text joined to it", "input": "(https://ex.com/ab)cd z"},
+      {"ops": [["detect_url", 20, 0], ["current_url_text"]], "result": null},
+      {"ops": [["detect_url", 17, 0], ["current_url_text"]], "result": "https://ex.com/ab"}
     ]},
     {"name": "detect_url_regex", "steps": [
       {"screen": {"cols": 30, "lines": 5, "scrollback": 5, "options": {"detect_url_regex": ["[[:alnum:]_./-]+\\.[[:alnum:]]+:[0-9]+"]}}, "comment": "The expressions match text that is not a URL, under the mouse", "input": "see src/foo.py:42 here"},

@@ -1800,6 +1800,7 @@ typedef bool (* GLFWhandleurlopen)(const char*);
 typedef void (* GLFWapplicationwillfinishlaunchingfun)(bool);
 typedef bool (* GLFWcocoatogglefullscreenfun)(GLFWwindow*);
 typedef void (* GLFWcocoarenderframefun)(GLFWwindow*);
+typedef void (* GLFWcocoafullscreenchangedfun)(GLFWwindow*, bool);
 typedef void (*GLFWwaylandframecallbackfunc)(unsigned long long id);
 typedef void (*GLFWDBusnotificationcreatedfun)(unsigned long long, uint32_t, void*);
 typedef void (*GLFWDBusnotificationactivatedfun)(uint32_t, int, const char*);
@@ -2411,6 +2412,14 @@ GFW_EXTERN glfwSetCocoaURLOpenCallback_func glfwSetCocoaURLOpenCallback_impl;
 typedef GLFWcocoatogglefullscreenfun (*glfwSetCocoaToggleFullscreenIntercept_func)(GLFWwindow*, GLFWcocoatogglefullscreenfun);
 GFW_EXTERN glfwSetCocoaToggleFullscreenIntercept_func glfwSetCocoaToggleFullscreenIntercept_impl;
 #define glfwSetCocoaToggleFullscreenIntercept glfwSetCocoaToggleFullscreenIntercept_impl
+
+typedef GLFWcocoafullscreenchangedfun (*glfwSetCocoaFullscreenChangedCallback_func)(GLFWwindow*, GLFWcocoafullscreenchangedfun);
+GFW_EXTERN glfwSetCocoaFullscreenChangedCallback_func glfwSetCocoaFullscreenChangedCallback_impl;
+#define glfwSetCocoaFullscreenChangedCallback glfwSetCocoaFullscreenChangedCallback_impl
+
+typedef bool (*glfwCocoaIsFullscreenPending_func)(GLFWwindow*);
+GFW_EXTERN glfwCocoaIsFullscreenPending_func glfwCocoaIsFullscreenPending_impl;
+#define glfwCocoaIsFullscreenPending glfwCocoaIsFullscreenPending_impl
 
 typedef GLFWapplicationshouldhandlereopenfun (*glfwSetApplicationShouldHandleReopen_func)(GLFWapplicationshouldhandlereopenfun);
 GFW_EXTERN glfwSetApplicationShouldHandleReopen_func glfwSetApplicationShouldHandleReopen_impl;

@@ -70,6 +70,9 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		name = opts.Title
 	case opts.Role == "scrollback" && len(args) == 0:
 		name = "scrollback"
+	case opts.Role == "man" && len(args) == 0 && os.Getenv("MAN_PN") != "":
+		// the name of the page, such as ls(1), which man-db gives its pager
+		name = os.Getenv("MAN_PN")
 	}
 	src := NewSource()
 	// only kitty gives the pager images, see images.go
@@ -79,7 +82,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	if err != nil {
 		return 1, err
 	}
-	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers, live: opts.LiveInput}
+	in_opts := input_options{follow: opts.Follow, wrap_markers: opts.WrapMarkers, live: opts.LiveInput, man_links: opts.Role == "man"}
 	// the colors change with those of the terminal, see colors.go
 	lp, err := loop.New(loop.ColorSchemeChangeNotifications)
 	if err != nil {
@@ -87,6 +90,10 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	}
 	app := new_app(lp, conf, src, name, opts.Follow)
 	app.disabled = disabled
+	if opts.Role == "man" {
+		// the name of the page, to format it again when the window is resized, see man.go
+		app.show_man_pages(utils.IfElse(len(args) == 0, os.Getenv("MAN_PN"), ""))
+	}
 	app.set_start(opts.Line, opts.CursorLine, opts.CursorColumn)
 	app.live_input = opts.LiveInput
 	// the other files are read without the locator of the rows of the start, see files.go
@@ -98,7 +105,7 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 	// only text that is read once is highlighted, and not the text of a
 	// screen, which has wrap markers, nor STDIN, unless its language is given,
 	// see highlight.go
-	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role != "scrollback" && !opts.WrapMarkers {
+	if opts.Syntax != "never" && (len(args) > 0 || syntax != "") && !opts.Follow && opts.Role == "pager" && !opts.WrapMarkers {
 		app.file_opts.highlight, app.file_opts.syntax = true, syntax
 		// the path is used to detect the language, which is given for STDIN
 		path := "STDIN"
@@ -107,6 +114,8 @@ func main(_ *cli.Command, opts *Options, args []string) (rc int, err error) {
 		}
 		in_opts.highlight = &highlight_spec{path: path, syntax: syntax}
 	}
+	// shared by fits_in_window() and the reading of the rest of the input
+	in_opts.decoders = new_input_decoders(in_opts)
 	// live input does not end, so whether it fits is not known
 	if opts.QuitIfOneScreen && !opts.Follow && !opts.LiveInput && len(args) < 2 {
 		if fits, err := fits_in_window(input_file, src, in_opts); err != nil || fits {

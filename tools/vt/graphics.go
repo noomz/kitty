@@ -16,6 +16,7 @@ import (
 const (
 	max_image_dimension           = 10000
 	default_storage_limit         = 320 * 1024 * 1024
+	max_image_filename_size       = 2048
 	max_graphics_data_size        = 4 * 100000000
 	default_frame_gap             = 40
 	parent_depth_limit            = 8
@@ -105,9 +106,12 @@ type graphics_image struct {
 // The data being loaded by a command, perhaps in several chunks, matches LoadData in graphics.h
 type graphics_load_data struct {
 	// The data received so far, and the most that is accepted. That is the size of the data of
-	// the image, with a little more for the header of compressed data. Not allocated in advance.
+	// the image, with a little more for the header of compressed data.
 	buf          []byte
 	buf_capacity uint64
+	// The last buffer allocated for directly transmitted data. Only these are used again, see image_buffers, as they are
+	// known to have no other users, unlike the data that comes from ImageFilePolicy.ReadData.
+	own_buf []byte
 	// The data of the image once it has been processed, which is the start of buf
 	data                                                        []byte
 	data_sz                                                     uint64
@@ -129,7 +133,7 @@ type graphics_manager struct {
 	used_storage     uint64
 	images           []*graphics_image
 	// The data of the frames of the images, in place of the disk cache of kitty
-	cache      map[image_and_frame][]byte
+	cache      map[image_and_frame]cached_image_data
 	cache_size uint64
 	// The code and message of the error of the command being handled, empty if there is none
 	command_response string
@@ -149,7 +153,7 @@ type graphics_manager struct {
 
 // A graphics manager that asks policy which files it may read
 func new_graphics_manager(policy *ImageFilePolicy) *graphics_manager {
-	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame][]byte), policy: policy}
+	return &graphics_manager{storage_limit: default_storage_limit, cache: make(map[image_and_frame]cached_image_data), policy: policy}
 }
 
 // The images the manager has
@@ -173,18 +177,27 @@ func (self *graphics_manager) tick() uint64 {
 	return self.clock
 }
 
+type cached_image_data struct {
+	data []byte
+	// Whether nothing else has a reference to data, so that its memory can be used for another image when it is removed
+	is_reusable bool
+}
+
 // Take ownership of data and store it for the frame x, replacing what was stored. Matches add_to_cache()
-func (self *graphics_manager) add_to_cache(x image_and_frame, data []byte) {
+func (self *graphics_manager) add_to_cache(x image_and_frame, data cached_image_data) {
 	self.remove_from_cache(x)
 	self.cache[x] = data
-	self.cache_size += uint64(len(data))
+	self.cache_size += uint64(len(data.data))
 }
 
 // Matches remove_from_cache()
 func (self *graphics_manager) remove_from_cache(x image_and_frame) {
 	if d, found := self.cache[x]; found {
-		self.cache_size -= uint64(len(d))
+		self.cache_size -= uint64(len(d.data))
 		delete(self.cache, x)
+		if d.is_reusable {
+			release_image_buffer(d.data)
+		}
 	}
 }
 
@@ -194,7 +207,7 @@ func (self *graphics_manager) read_from_cache(x image_and_frame) ([]byte, bool) 
 	if !found {
 		return nil, false
 	}
-	return slices.Clone(d), true
+	return slices.Clone(d.data), true
 }
 
 // The image with the internal id, or nil. Matches img_by_internal_id()

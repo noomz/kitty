@@ -5306,12 +5306,19 @@ screen_cursor_forward(Screen *self, unsigned int count /*=1*/) {
 
 void
 screen_cursor_up(Screen *self, unsigned int count /*=1*/, bool do_carriage_return /*=false*/, int move_direction /*=-1*/) {
-    bool in_margins = cursor_within_margins(self);
+    // The cursor stops at the margin it moves towards, or at the edge of the
+    // screen if it is already beyond that margin
+    unsigned int y = self->cursor->y;
     if (count == 0) count = 1;
-    if (move_direction < 0 && count > self->cursor->y) self->cursor->y = 0;
-    else self->cursor->y += move_direction * count;
+    if (move_direction < 0) {
+        unsigned int top = y >= self->margin_top ? self->margin_top : 0;
+        self->cursor->y = count < y - top ? y - count : top;
+    } else {
+        unsigned int bottom = y <= self->margin_bottom ? self->margin_bottom : self->lines - 1;
+        self->cursor->y = count < bottom - y ? y + count : bottom;
+    }
     if (do_carriage_return) self->cursor->x = 0;
-    screen_ensure_bounds(self, true, in_margins);
+    screen_ensure_bounds(self, false, false);
 }
 
 void
@@ -5322,6 +5329,14 @@ screen_cursor_up1(Screen *self, unsigned int count /*=1*/) {
 void
 screen_cursor_down(Screen *self, unsigned int count /*=1*/) {
     screen_cursor_up(self, count, false, 1);
+}
+
+void
+screen_vertical_position_relative(Screen *self, unsigned int count /*=1*/) {
+    // VPR, unlike CUD, is only limited by the bottom margin in origin mode
+    if (count == 0) count = 1;
+    self->cursor->y += MIN(count, self->lines);
+    screen_ensure_bounds(self, false, true);
 }
 
 void
@@ -6781,7 +6796,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
                     case NO_CURSOR_SHAPE:
                     case CURSOR_HOLLOW:
                     case NUM_OF_CURSOR_SHAPES: shape = 1; break;
-                    case CURSOR_BLOCK: shape = self->cursor->non_blinking ? 2 : 0; break;
+                    case CURSOR_BLOCK: shape = self->cursor->non_blinking ? 2 : 1; break;
                     case CURSOR_UNDERLINE: shape = self->cursor->non_blinking ? 4 : 3; break;
                     case CURSOR_BEAM: shape = self->cursor->non_blinking ? 6 : 5; break;
                 }
@@ -6794,7 +6809,7 @@ screen_request_capabilities(Screen *self, char c, const char *query) {
             } else if (strcmp("r", query) == 0) { // DECSTBM
                 shape = snprintf(buf, sizeof(buf), "1$r%u;%ur", self->margin_top + 1, self->margin_bottom + 1);
             } else if (strcmp("*x", query) == 0) { // DECSACE
-                shape = snprintf(buf, sizeof(buf), "1$r%d*x", self->modes.mDECSACE ? 1 : 0);
+                shape = snprintf(buf, sizeof(buf), "1$r%d*x", self->modes.mDECSACE ? 2 : 0);
             } else {
                 shape = snprintf(buf, sizeof(buf), "0$r");
             }
@@ -8483,10 +8498,19 @@ get_last_hostname_char_pos(Line *line, index_type url_start) {
 
 static void
 extend_url(
-    Screen *screen, Line *line, index_type *x, index_type *y, char_type sentinel, bool newlines_allowed, index_type last_hostname_char_pos, index_type scale) {
+    Screen *screen,
+    Line *line,
+    index_type *x,
+    index_type *y,
+    char_type sentinel,
+    unsigned *bracket_depth,
+    bool newlines_allowed,
+    index_type last_hostname_char_pos,
+    index_type scale) {
     unsigned int count = 0;
     bool has_newline = false;
     index_type orig_y = *y;
+    unsigned depth_at_line_start = *bracket_depth;
     while (count++ < 20) {
         bool in_hostname = last_hostname_char_pos >= line->xnum;
         has_newline = !line->cpu_cells[line->xnum - 1].next_char_was_wrapped;
@@ -8497,7 +8521,8 @@ extend_url(
             next_line_starts_with_url_chars = line_startswith_url_chars(line, in_hostname, screen->lc);
             has_newline = !visual_line_is_continued(screen, *y + 2 * scale);
             if (next_line_starts_with_url_chars && has_newline && !newlines_allowed) next_line_starts_with_url_chars = false;
-            if (sentinel && next_line_starts_with_url_chars && cell_is_char(line->cpu_cells, sentinel)) next_line_starts_with_url_chars = false;
+            if (sentinel && !*bracket_depth && next_line_starts_with_url_chars && cell_is_char(line->cpu_cells, sentinel))
+                next_line_starts_with_url_chars = false;
         }
         line = screen_visual_line(screen, *y + scale);
         if (!line) break;
@@ -8508,12 +8533,18 @@ extend_url(
                 if (last_hostname_char_pos >= line->xnum) in_hostname = false;
             }
         }
-        index_type new_x = line_url_end_at(line, 0, false, sentinel, next_line_starts_with_url_chars, in_hostname, last_hostname_char_pos, screen->lc);
-        if (!new_x && !line_startswith_url_chars(line, in_hostname, screen->lc)) break;
+        const unsigned depth_before = *bracket_depth;
+        index_type new_x =
+            line_url_end_at(line, 0, false, sentinel, bracket_depth, next_line_starts_with_url_chars, in_hostname, last_hostname_char_pos, screen->lc);
+        if (!new_x && !line_startswith_url_chars(line, in_hostname, screen->lc)) {
+            *bracket_depth = depth_before;
+            break;
+        }
+        depth_at_line_start = depth_before;
         *y += scale;
         *x = new_x;
     }
-    if (sentinel && *x == 0 && *y > orig_y) {
+    if (sentinel && !depth_at_line_start && *x == 0 && *y > orig_y) {
         line = screen_visual_line(screen, *y);
         if (line && cell_is_char(line->cpu_cells, sentinel)) {
             *y -= scale;
@@ -8663,6 +8694,7 @@ screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
         return hid;
     }
     char_type sentinel = 0;
+    unsigned bracket_depth = 0;
     const bool newlines_allowed = !is_excluded_from_url('\n');
     index_type last_hostname_char_pos = screen->columns;
     url_start = line_url_start_at(line, x, screen->lc);
@@ -8678,12 +8710,15 @@ screen_detect_url(Screen *screen, unsigned int x, unsigned int y, bool mark) {
         }
         sentinel = get_url_sentinel(line, url_start);
         last_hostname_char_pos = get_last_hostname_char_pos(line, url_start);
-        url_end = line_url_end_at(line, x, true, sentinel, next_line_starts_with_url_chars, x <= last_hostname_char_pos, last_hostname_char_pos, screen->lc);
+        // The mouse is after the end of the URL if a sentinel that is not part of it is before x
+        if (url_bracket_depth(line, url_start, x, sentinel, &bracket_depth))
+            url_end = line_url_end_at(
+                line, x, true, sentinel, &bracket_depth, next_line_starts_with_url_chars, x <= last_hostname_char_pos, last_hostname_char_pos, screen->lc);
     }
     has_url = url_end > url_start;
     if (has_url) {
         index_type y_extended = y;
-        extend_url(screen, line, &url_end, &y_extended, sentinel, newlines_allowed, last_hostname_char_pos, scale);
+        extend_url(screen, line, &url_end, &y_extended, sentinel, &bracket_depth, newlines_allowed, last_hostname_char_pos, scale);
         screen_mark_url(screen, url_start, y, url_end, y_extended);
     } else if (OPT(detect_url_regex).count && detect_url_with_regex(screen, x, y, line->text_cache)) {
         has_url = true;

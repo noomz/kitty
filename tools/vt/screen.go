@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/kovidgoyal/kitty/tools/wcswidth"
 )
 
 var _ = fmt.Print
@@ -115,6 +117,13 @@ type Screen struct {
 	last_glyph_limit_gc_at time.Time
 	// The char repeated by RepeatCharacter, so that it does not allocate
 	repeat_buf *[64]rune
+	// The chars draw_combining_char_run() collects, here so that it does not have to be zeroed for every call
+	combining_run [32]rune
+	// The last char that was not ASCII in the cell before drawn text and the segmentation state after it
+	last_segmented_char struct {
+		ch  rune
+		seg wcswidth.GraphemeSegmentationResult
+	}
 }
 
 func NewScreen(columns, lines, scrollback uint) (*Screen, error) {
@@ -268,22 +277,42 @@ func (self *Screen) cursor_move(count uint, forward, allow_move_to_previous_line
 	}
 }
 
+// The cursor stops at the margin it moves towards, or at the edge of the
+// screen if it is already beyond that margin
 func (self *Screen) cursor_up(count uint, do_carriage_return bool, down bool) {
-	in_margins := self.cursor_within_margins()
+	y := self.Cursor.Y
 	if count == 0 {
 		count = 1
 	}
 	if down {
-		self.Cursor.Y += count
-	} else if count > self.Cursor.Y {
-		self.Cursor.Y = 0
+		bottom := self.lines - 1
+		if y <= self.margin_bottom {
+			bottom = self.margin_bottom
+		}
+		self.Cursor.Y = bottom
+		if count < bottom-y {
+			self.Cursor.Y = y + count
+		}
 	} else {
-		self.Cursor.Y -= count
+		top := uint(0)
+		if y >= self.margin_top {
+			top = self.margin_top
+		}
+		self.Cursor.Y = top
+		if count < y-top {
+			self.Cursor.Y = y - count
+		}
 	}
 	if do_carriage_return {
 		self.Cursor.X = 0
 	}
-	self.ensure_bounds(true, in_margins)
+	self.ensure_bounds(false, false)
+}
+
+// VPR, unlike CUD, is only limited by the bottom margin in origin mode
+func (self *Screen) VerticalPositionRelative(count uint) {
+	self.Cursor.Y += min(max(count, 1), self.lines)
+	self.ensure_bounds(false, true)
 }
 
 func (self *Screen) Backspace()            { self.cursor_move(1, false, true) }
@@ -350,12 +379,13 @@ func (self *Screen) Tab() {
 // Fill the cells of a tab with spaces, if they are all empty, marking the first
 // as a tab, see the use of '\t' in text cache entries in kitty/screen.c.
 func (self *Screen) fill_tab_cells(x, diff uint) {
-	cells := self.linebuf.Line(self.Cursor.Y).Cells[x : x+diff]
+	cells := self.linebuf.cells_for_line_untracked(self.Cursor.Y)[x : x+diff]
 	for i := range cells {
 		if c := &cells[i]; c.HasText() && !c.IsChar(' ') {
 			return
 		}
 	}
+	self.linebuf.note_written(self.Cursor.Y, x+diff)
 	for i := range cells {
 		cells[i].SetChar(' ')
 	}
